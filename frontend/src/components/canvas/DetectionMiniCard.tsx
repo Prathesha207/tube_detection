@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import type { TubeEntity } from '../../types';
 import { Layers, ChevronDown, ChevronUp } from 'lucide-react';
+import { TRACE_STYLE, getTubePalette } from '../../utils/tubeOverlayTheme';
 
 interface DetectionMiniCardProps {
   tubes: TubeEntity[];
   selectedTubeId?: string | null;
   onSelectTube?: (id: string | null) => void;
+  hoveredTubeId?: string | null;
+  onHoverTube?: (id: string | null) => void;
   isRunning?: boolean;
   className?: string;
 }
@@ -14,6 +17,8 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
   tubes,
   selectedTubeId,
   onSelectTube,
+  hoveredTubeId,
+  onHoverTube,
   isRunning = false,
   className = '',
 }) => {
@@ -98,9 +103,11 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
                   </div>
                 ) : (
                   activeTubes.map((d, idx) => {
-                    const isHead = d.role === 'HEAD';
+                    const isHead = String(d.role || '').toUpperCase() === 'HEAD';
                     const isSelected = selectedTubeId != null && String(d.id) === String(selectedTubeId);
+                    const isHovered = hoveredTubeId != null && String(d.id) === String(hoveredTubeId);
                     const isBlue = String(d.tube_color || '').toLowerCase() === 'blue';
+                    const palette = getTubePalette(d.tube_color, d.role);
                     const widthStr = formatWidth(d);
                     const hasWidth = widthStr !== '--';
 
@@ -108,15 +115,27 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
                       <div
                         key={`mini-det-${d.id ?? idx}`}
                         onClick={() => onSelectTube?.(isSelected ? null : String(d.id))}
+                        onMouseEnter={() => onHoverTube?.(String(d.id))}
+                        onMouseLeave={() => onHoverTube?.(null)}
                         role="button"
                         tabIndex={0}
-                        className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg font-mono text-[10.5px] border transition-all cursor-pointer shrink-0 ${isSelected
+                        className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg font-mono text-[10.5px] border transition-all cursor-pointer shrink-0 ${
+                          isSelected || isHovered
                             ? 'bg-sky-500/20 border-sky-400 text-[var(--text-primary)] shadow-xs ring-1 ring-sky-400/50'
                             : 'bg-[var(--bg-card)]/70 hover:bg-[var(--bg-card)] border-[var(--border-color)]/70 text-[var(--text-primary)] hover:border-sky-500/50'
-                          }`}
+                        }`}
                       >
-                        {/* ID displayed directly first */}
+                        {/* Swatch + ID displayed directly first */}
                         <div className="flex items-center gap-1 shrink-0">
+                          <span
+                            aria-hidden="true"
+                            className={`w-2.5 h-2.5 rounded-none border-[1.5px] shrink-0 ${isHead ? 'border-dashed' : 'border-solid'}`}
+                            style={{
+                              borderColor: palette.swatchBorder,
+                              backgroundColor: palette.swatchBg,
+                            }}
+                            title={isHead ? 'Dashed square box (HEAD)' : 'Solid square box (TAIL)'}
+                          />
                           <span className="text-[10px] font-bold text-[var(--text-secondary)] font-mono">
                             ID:{d.displayId ?? d.id}
                           </span>
@@ -125,8 +144,8 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
                           <span
                             className={`px-1.5 py-0.2 rounded text-[8.5px] font-black uppercase tracking-wider leading-tight ${
                               isBlue
-                                ? (isHead ? 'bg-sky-500 text-white' : 'bg-sky-600 text-white')
-                                : (isHead ? 'bg-white text-slate-900 border border-slate-200' : 'bg-slate-100 text-slate-900 border border-slate-300')
+                                ? (isHead ? 'bg-sky-500 text-white' : 'bg-cyan-600 text-white')
+                                : (isHead ? 'bg-white text-slate-900 border border-slate-300' : 'bg-slate-200 text-slate-900 border border-slate-400')
                             }`}
                           >
                             {d.role || 'END'}
@@ -179,6 +198,27 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
                       </div>
                     );
                   })
+                )}
+
+                {activeTubes.length > 0 && (
+                  <div className="mt-0.5 pt-1 border-t border-[var(--border-color)]/60 flex items-center justify-between gap-2 px-1 text-[8.5px] font-mono text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 border-[1.5px] border-dashed border-sky-500 inline-block" />
+                      Head
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 border-[1.5px] border-solid border-cyan-500 inline-block" />
+                      Tail
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-0.5 inline-block rounded-full" style={{ backgroundColor: TRACE_STYLE.core }} />
+                      Trace
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-0 border-t-[1.5px] border-dashed border-slate-400 inline-block" />
+                      After
+                    </span>
+                  </div>
                 )}
               </div>
             )}

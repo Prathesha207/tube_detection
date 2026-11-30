@@ -1,5 +1,5 @@
 # config.yaml - tube head/tail + wrapper trace with depth (XYZ)
-model_path: ../model/best.pt
+model_path: ../model/tube_colour_new_with_wrapper_best.pt
 video: null
 device: "0"
 
@@ -23,7 +23,7 @@ class_conf:
 iou: 0.7
 
 # 4. confirmation (instant single-frame detection for real-time live sync, no multi-frame lag)
-min_frames: 1
+min_frames: 3
 min_frames_tail: null
 
 # 5. duplicate cleanup for heads/tails (unchanged)
@@ -57,7 +57,7 @@ depth_scale: 0.001        # depth video in millimetres
 depth_smooth: 15          # XYZ = median over the last 15 frames of the same end / trace
 
 # 9. trace out of the wrapper: pixels ALONG the tube, from where it leaves the wrapper
-trace_px: 100
+trace_px: 35
 trace_wrapper_gap: 4      # px: start this far outside the wrapper edge
 trace_path_step_px: 0     # e.g. 25 -> also XYZ every 25 px along the trace ("path_xyz")
 

@@ -16,6 +16,7 @@ export interface PersistedSessionState {
   selectedTubeId?: string | null;
   videoDimensions?: { width: number; height: number } | null;
   isRunning?: boolean;
+  tracePx?: number;
 }
 
 export function saveSessionState(state: Partial<PersistedSessionState>) {
@@ -50,5 +51,24 @@ export function loadSessionState(): PersistedSessionState | null {
 export function clearSessionState() {
   try {
     sessionStorage.removeItem(KEY);
+  } catch { }
+}
+
+/**
+ * Clears active video/run keys from sessionStorage while keeping user-selected
+ * settings like sourceType and tracePx intact across Ctrl+R.
+ */
+export function clearVideoSessionState() {
+  try {
+    const existing = loadSessionState();
+    if (!existing) return;
+    const preserved: Partial<PersistedSessionState> = {};
+    if (existing.sourceType) preserved.sourceType = existing.sourceType;
+    if (typeof existing.tracePx === 'number') preserved.tracePx = existing.tracePx;
+    if (Object.keys(preserved).length === 0) {
+      sessionStorage.removeItem(KEY);
+    } else {
+      sessionStorage.setItem(KEY, JSON.stringify(preserved));
+    }
   } catch { }
 }

@@ -1,10 +1,18 @@
 import React, { useState, useMemo } from 'react';
 import type { TubeEntity, TubeMask, TubeWrapper, TubeTrace, LabelMode } from '../../types';
+import {
+  TRACE_STYLE,
+  buildTubeOverlayGeometry,
+  getTubePalette,
+  polygonToSmoothPath,
+} from '../../utils/tubeOverlayTheme';
 
 interface BoundingBoxOverlayProps {
   tubes: TubeEntity[];
   selectedTubeId: string | null;
   onSelectTube: (id: string | null) => void;
+  hoveredTubeId?: string | null;
+  onHoverTube?: (id: string | null) => void;
   labelMode?: LabelMode;
   boxesOnly?: boolean;
   tubeMasks?: TubeMask[];
@@ -131,6 +139,8 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
   tubes,
   selectedTubeId,
   onSelectTube,
+  hoveredTubeId: controlledHoveredTubeId,
+  onHoverTube,
   labelMode = 'hidden',
   boxesOnly = false,
   tubeMasks = [],
@@ -139,7 +149,16 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
   frameWidth = 0,
   frameHeight = 0,
 }) => {
-  const [hoveredTubeId, setHoveredTubeId] = useState<string | null>(null);
+  const [localHoveredTubeId, setLocalHoveredTubeId] = useState<string | null>(null);
+  const hoveredTubeId = controlledHoveredTubeId !== undefined ? controlledHoveredTubeId : localHoveredTubeId;
+  const setHoveredTubeId = (id: string | null) => {
+    if (onHoverTube) {
+      onHoverTube(id);
+    } else {
+      setLocalHoveredTubeId(id);
+    }
+  };
+  const focusedTubeId = hoveredTubeId ?? selectedTubeId ?? null;
 
   const validTubes = useMemo(() => {
     return tubes.filter((tube) => {
@@ -247,48 +266,11 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
     return result;
   }, [validTubes]);
 
-  // Stable multi-polygon SVG path compilation for tube segmentation masks.
-  // Grouping by tube color into two permanent layers prevents React key recycling
-  // and eliminates color-flipping flickers between frames.
-  const { whiteTubePath, blueTubePath } = useMemo(() => {
-    const whitePolys: number[][][] = [];
-    const bluePolys: number[][][] = [];
-
-    for (const mask of tubeMasks) {
-      if ((mask as any).held) continue; // Never render ghost/held masks
-      const color = String(mask.tube_color || '').toLowerCase();
-      if (color !== 'blue' && color !== 'white') continue;
-      const polys = (mask.polygons && mask.polygons.length > 0)
-        ? mask.polygons
-        : (mask.polygon && mask.polygon.length >= 3 ? [mask.polygon] : []);
-
-      for (const p of polys) {
-        if (p && p.length >= 3) {
-          if (color === 'blue') {
-            bluePolys.push(p);
-          } else {
-            whitePolys.push(p);
-          }
-        }
-      }
-    }
-
-    const toPathD = (polys: number[][][]): string => {
-      if (!polys.length) return '';
-      return polys
-        .map((poly) => {
-          const start = poly[0];
-          const lines = poly.slice(1).map(([x, y]) => `L ${x} ${y}`).join(' ');
-          return `M ${start[0]} ${start[1]} ${lines} Z`;
-        })
-        .join(' ');
-    };
-
-    return {
-      whiteTubePath: toPathD(whitePolys),
-      blueTubePath: toPathD(bluePolys),
-    };
-  }, [tubeMasks]);
+  // Smooth Bezier tube segments (split Before/After Wrapper) and trace_px paths linked to HEAD/TAIL ends.
+  const { segments, matchedTraces } = useMemo(
+    () => buildTubeOverlayGeometry(tubeMasks, traces, wrapper, validTubes, frameWidth, frameHeight),
+    [tubeMasks, traces, wrapper, validTubes, frameWidth, frameHeight],
+  );
 
   return (
     <div className="absolute inset-0 w-full h-full pointer-events-none z-20">
@@ -299,37 +281,41 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
           preserveAspectRatio="none"
           aria-hidden="true"
         >
-          {/* WHITE TUBES: Neat clean outline + subtle translucent fill */}
-          {whiteTubePath && (
-            <g key="layer-white-tubes">
-              <path
-                d={whiteTubePath}
-                fill="rgba(255, 255, 255, 0.12)"
-                stroke="#f8fafc"
-                strokeOpacity={0.95}
-                strokeWidth={1.2}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                vectorEffect="non-scaling-stroke"
-              />
+          {/* TUBE MASKS (Before Wrapper = solid ribbon; After Wrapper = dashed ribbon) */}
+          {segments.length > 0 && (
+            <g key="layer-tube-segments">
+              {segments.map((seg) => {
+                const palette = getTubePalette(seg.color, seg.role);
+                const isFocused = focusedTubeId != null && seg.matchedTubeId === focusedTubeId;
+                const isDimmed = focusedTubeId != null && !isFocused;
+                return (
+                  <g key={seg.key} style={{ opacity: isDimmed ? 0.25 : 1, transition: 'opacity 120ms ease' }}>
+                    <path
+                      d={seg.pathD}
+                      fill="none"
+                      stroke={palette.halo}
+                      strokeWidth={isFocused ? 2.6 : 2.1}
+                      strokeDasharray={seg.isAfterWrapper ? '4 2.5' : undefined}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <path
+                      d={seg.pathD}
+                      fill={seg.isAfterWrapper ? palette.maskAfterFill : palette.maskBeforeFill}
+                      stroke={palette.stroke}
+                      strokeWidth={isFocused ? 1.55 : 1.15}
+                      strokeDasharray={seg.isAfterWrapper ? '4 2.5' : undefined}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </g>
+                );
+              })}
             </g>
           )}
 
-          {/* BLUE TUBES: Neat clean outline + subtle translucent fill */}
-          {blueTubePath && (
-            <g key="layer-blue-tubes">
-              <path
-                d={blueTubePath}
-                fill="rgba(56, 189, 248, 0.12)"
-                stroke="#38bdf8"
-                strokeOpacity={0.95}
-                strokeWidth={1.2}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                vectorEffect="non-scaling-stroke"
-              />
-            </g>
-          )}
           {/* WRAPPER BAND: Distinct sleek polygon overlay when detected */}
           {wrapper?.polygon && wrapper.polygon.length >= 3 && (
             <g key="layer-wrapper">
@@ -360,91 +346,98 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
             </g>
           )}
 
-          {/* TRACE PATHS: Ultra-thin, precise centerline traces out of wrapper */}
-          {traces && traces.length > 0 && (
+          {/* TRACE PATHS: Smooth luminous centerline traces (clearly visible across light & dark surfaces) */}
+          {matchedTraces.length > 0 && (
             <g key="layer-traces">
-              {traces.map((tr: TubeTrace, trIdx: number) => {
-                if (!tr.path || tr.path.length < 2) return null;
-                const pathD = tr.path.reduce((acc: string, pt: [number, number], i: number) => `${acc} ${i === 0 ? 'M' : 'L'} ${pt[0]} ${pt[1]}`, '');
-                const isBlue = String(tr.tube_color || '').toLowerCase() === 'blue';
-                const traceColor = isBlue ? '#38bdf8' : '#f8fafc';
-                const endPt = tr.path[tr.path.length - 1];
+              {matchedTraces.map((tr) => {
+                const isFocused = focusedTubeId != null && tr.matchedTubeId === focusedTubeId;
+                const isDimmed = focusedTubeId != null && !isFocused;
                 return (
-                  <g key={`trace-${tr.tube_id ?? 'untracked'}-${trIdx}`}>
+                  <g key={tr.key} style={{ opacity: isDimmed ? 0.25 : 1, transition: 'opacity 120ms ease' }}>
                     <path
-                      d={pathD}
+                      d={tr.pathD}
                       fill="none"
-                      stroke="rgba(0, 0, 0, 0.55)"
-                      strokeWidth={1.8}
+                      stroke={TRACE_STYLE.halo}
+                      strokeWidth={isFocused ? 3.2 : 2.6}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       vectorEffect="non-scaling-stroke"
                     />
                     <path
-                      d={pathD}
+                      d={tr.pathD}
                       fill="none"
-                      stroke={traceColor}
-                      strokeWidth={1.1}
-                      strokeDasharray="3 3"
+                      stroke={TRACE_STYLE.core}
+                      strokeWidth={isFocused ? 1.9 : 1.5}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       vectorEffect="non-scaling-stroke"
                     />
-                    {endPt && (
-                      <circle
-                        cx={endPt[0]}
-                        cy={endPt[1]}
-                        r={2.2}
-                        fill={traceColor}
-                        stroke="#0f172a"
-                        strokeWidth="1"
-                      />
-                    )}
+                    <circle
+                      cx={tr.startPt[0]}
+                      cy={tr.startPt[1]}
+                      r={2.2}
+                      fill={TRACE_STYLE.dotFill}
+                      stroke={TRACE_STYLE.dotStroke}
+                      strokeWidth={0.9}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <circle
+                      cx={tr.endPt[0]}
+                      cy={tr.endPt[1]}
+                      r={2.4}
+                      fill={TRACE_STYLE.dotFill}
+                      stroke={TRACE_STYLE.dotStroke}
+                      strokeWidth={0.9}
+                      vectorEffect="non-scaling-stroke"
+                    />
                   </g>
                 );
               })}
             </g>
           )}
 
+          {/* HEAD & TAIL END MASKS: Clean transparent smoothed contours inside dashed (HEAD) / solid (TAIL) boxes */}
           {tubes.map((end) => {
             if ((end as any).held || !end.polygon || end.polygon.length < 3) return null;
-            const isBlue = String(end.tube_color || '').toLowerCase() === 'blue';
-            // Blue tube = Sky Blue; White tube = Crisp White
-            const colorStroke = isBlue ? '#38bdf8' : '#f8fafc';
-            const colorFill = isBlue ? 'rgba(56, 189, 248, 0.14)' : 'rgba(255, 255, 255, 0.14)';
+            const pathD = polygonToSmoothPath(end.polygon);
+            if (!pathD) return null;
+            const palette = getTubePalette(end.tube_color, end.role);
+            const isFocused = focusedTubeId != null && end.id === focusedTubeId;
+            const isDimmed = focusedTubeId != null && !isFocused;
             return (
-              <polygon
-                key={`end-mask-${end.id}`}
-                points={end.polygon.map(([x, y]: [number, number]) => `${x},${y}`).join(' ')}
-                fill={colorFill}
-                stroke={colorStroke}
-                strokeWidth={1.0}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                vectorEffect="non-scaling-stroke"
-              />
+              <g key={`end-mask-${end.id}`} style={{ opacity: isDimmed ? 0.25 : 1, transition: 'opacity 120ms ease' }}>
+                <path
+                  d={pathD}
+                  fill="none"
+                  stroke={palette.halo}
+                  strokeWidth={isFocused ? 2.4 : 1.9}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <path
+                  d={pathD}
+                  fill={isFocused ? palette.endHoverFill : 'transparent'}
+                  stroke={palette.stroke}
+                  strokeWidth={isFocused ? 1.4 : 1.05}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </g>
             );
           })}
         </svg>
       )}
-      {/* High-Visibility Bounding Boxes */}
-      {validTubes.map((tube, idx) => {
+      {/* Clean Square Bounding Boxes: Dashed = HEAD, Solid Full Box = TAIL (no corner brackets) */}
+      {validTubes.map((tube) => {
         const isSelected = tube.id === selectedTubeId;
         const isHovered = tube.id === hoveredTubeId;
-        const isHead = tube.role === 'HEAD';
+        const isHead = String(tube.role || '').toUpperCase() === 'HEAD';
         const placement = placementMap[tube.id] || createPlacement('left', tube.tube_color);
-
-        // Color coding: Blue tube = Sky Blue; White tube = Crisp White
         const isBlue = String(tube.tube_color || '').toLowerCase() === 'blue';
-        const borderColor = isBlue
-          ? (isSelected ? 'border-sky-300' : 'border-sky-400')
-          : (isSelected ? 'border-white' : 'border-slate-100');
-
-        const glowShadow = isBlue
-          ? (isSelected ? 'shadow-[0_0_8px_rgba(56,189,248,0.7)]' : isHovered ? 'shadow-[0_0_5px_rgba(56,189,248,0.45)]' : '')
-          : (isSelected ? 'shadow-[0_0_8px_rgba(255,255,255,0.7)]' : isHovered ? 'shadow-[0_0_5px_rgba(255,255,255,0.45)]' : '');
-
-        const bracketColor = isBlue ? 'border-sky-300' : 'border-white';
+        const palette = getTubePalette(tube.tube_color, tube.role);
+        const isDimmed = focusedTubeId != null && tube.id !== focusedTubeId;
         const effectiveZIndex = isSelected || isHovered ? 50 : placement.zIndex;
         const isCoasting = tube.status === 'COASTED' || Boolean(tube.is_coasting);
         const tooltipBelow = tube.y < 20;
@@ -481,17 +474,16 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
               width: `${tube.width}%`,
               height: `${tube.height}%`,
               zIndex: effectiveZIndex,
+              borderColor: palette.boxBorder,
+              boxShadow: isSelected || isHovered
+                ? `${palette.boxShadow}, 0 0 10px ${palette.boxBorder}`
+                : palette.boxShadow,
+              opacity: isDimmed ? 0.25 : isCoasting ? 0.65 : 1,
             }}
-            className={`absolute border rounded-xs transition-colors duration-75 ${
+            className={`absolute border-[1.5px] rounded-none transition-all duration-100 ${
               boxesOnly ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:bg-white/5'
-            } ${borderColor} ${glowShadow} bg-transparent ${isCoasting ? 'border-dashed opacity-70' : 'border-solid'
-              }`}
+            } bg-transparent ${isHead ? 'border-dashed' : 'border-solid'}`}
           >
-            {/* Corner Crosshair Brackets (Slim, high-precision outer corners) */}
-            <span className={`absolute -top-0.5 -left-0.5 w-2 h-2 border-t-[1.5px] border-l-[1.5px] ${bracketColor}`} />
-            <span className={`absolute -top-0.5 -right-0.5 w-2 h-2 border-t-[1.5px] border-r-[1.5px] ${bracketColor}`} />
-            <span className={`absolute -bottom-0.5 -left-0.5 w-2 h-2 border-b-[1.5px] border-l-[1.5px] ${bracketColor}`} />
-            <span className={`absolute -bottom-0.5 -right-0.5 w-2 h-2 border-b-[1.5px] border-r-[1.5px] ${bracketColor}`} />
 
             {/* 3. PINS MODE: Minimalist, non-intrusive numbered circle pins */}
             {!boxesOnly && labelMode === 'pins' && (

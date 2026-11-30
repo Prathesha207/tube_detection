@@ -223,6 +223,9 @@ def new_stats(**fields: Any) -> Dict[str, Any]:
 
 #################### 3b. Shared Utilities (used by both inference services) ####################
 
+DEFAULT_TRACE_PX: float = 35.0
+
+
 def _parse_trace_px(px: Any) -> Optional[float]:
     """Validate and normalise a user-supplied trace_px value.
 
@@ -237,6 +240,21 @@ def _parse_trace_px(px: Any) -> Optional[float]:
         return v if (v > 0 and np.isfinite(v)) else None
     except (TypeError, ValueError):
         return None
+
+
+def get_config_trace_px() -> float:
+    """Read trace_px from config.yaml, falling back to DEFAULT_TRACE_PX (35.0)."""
+    try:
+        import yaml
+        if Path(CONFIG_PATH).is_file():
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+            parsed = _parse_trace_px(cfg.get("trace_px"))
+            if parsed is not None:
+                return parsed
+    except Exception:
+        pass
+    return DEFAULT_TRACE_PX
 
 
 # ── Shared-analyzer singleton ──────────────────────────────────────────────────

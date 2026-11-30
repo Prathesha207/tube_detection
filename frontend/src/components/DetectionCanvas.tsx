@@ -127,6 +127,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [showHUD, setShowHUD] = useState(true);
+  const [hoveredTubeId, setHoveredTubeId] = useState<string | null>(null);
   const [labelMode, setLabelMode] = useState<LabelMode>(() => {
     try {
       const saved = localStorage.getItem('vision_ai_label_mode_v2');
@@ -318,10 +319,11 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     ((backendStats?.tails_total || 0) > 0)
   );
 
-  // Reset overlay state whenever inference stops so new runs start with the overlay
+  // Reset overlay state whenever inference stops or video session changes
   useEffect(() => {
-    if (!isRunning) {
+    if (!isRunning || !videoSessionId) {
       setIsFirstFrameLoaded(false);
+      setStreamError(false);
     }
   }, [isRunning, videoSessionId]);
 
@@ -794,6 +796,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                   frameHeight={effectiveFh}
                   selectedTubeId={selectedTubeId}
                   onSelectTube={onSelectTube}
+                  hoveredTubeId={hoveredTubeId}
+                  onHoverTube={setHoveredTubeId}
                   labelMode={labelMode}
                   boxesOnly={feedMode === 'blend'}
                 />
@@ -919,6 +923,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                 tubes={tubes}
                 selectedTubeId={selectedTubeId}
                 onSelectTube={onSelectTube}
+                hoveredTubeId={hoveredTubeId}
+                onHoverTube={setHoveredTubeId}
                 isRunning={isRunning}
               />
             </div>

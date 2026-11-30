@@ -498,7 +498,8 @@ export function useInferenceLoop({
     resetBBoxCache();
     setIsStarting(true);
     if (isCameraMode) {
-      cameraService.startLiveInference('live')
+      const tracePx = useInferenceStore.getState().tracePx;
+      cameraService.startLiveInference('live', tracePx)
         .then((result: any) => {
           setIsStarting(false);
           if (result?.status === 'error') throw new Error(result.message || 'Inference start failed');

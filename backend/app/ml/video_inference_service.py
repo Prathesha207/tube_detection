@@ -61,23 +61,12 @@ from .tube_analyzer import (
     get_shared_analyzer,
     set_shared_analyzer,
     _parse_trace_px,
+    get_config_trace_px,
 )
 
 logger = setup_logger("tube-video-inference")
 
-def _get_config_trace_px() -> float:
-    try:
-        import yaml
-        from app.ml.tube_analyzer import CONFIG_PATH
-        if os.path.exists(CONFIG_PATH):
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = yaml.safe_load(f) or {}
-            val = cfg.get("trace_px")
-            if val is not None:
-                return float(val)
-    except Exception:
-        pass
-    return 100.0
+_get_config_trace_px = get_config_trace_px
 
 _FINISHED_STATES = ("completed", "stopped", "error")
 _JPEG_QUALITY = 85
@@ -205,18 +194,39 @@ class VideoInferenceService:
         return analyzer
 
     # ------------------------------------------------------------- sessions
-    def stop_all_sessions(self):
+    def stop_all_sessions(self, exclude_session_id: Optional[str] = None):
         with self._sessions_lock:
-            sessions = list(self.sessions.values())
-        for session in sessions:
+            items = [(sid, s) for sid, s in self.sessions.items() if sid != exclude_session_id]
+        for _, session in items:
             session["stop_event"].set()
+            loop = session.get("loop")
+            q = session.get("queue")
+            if q is not None:
+                if loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(_put_latest, q, None)
+                    except RuntimeError:
+                        pass
+                else:
+                    try:
+                        _put_latest(q, None)
+                    except RuntimeError:
+                        pass
+
+    async def stop_other_sessions(self, exclude_session_id: Optional[str] = None, timeout: float = 3.0):
+        with self._sessions_lock:
+            other_ids = [sid for sid in self.sessions.keys() if sid != exclude_session_id]
+        for sid in other_ids:
+            await self.stop_session(sid, timeout=timeout)
 
     def delete_session(self, session_id: str):
         with self._sessions_lock:
             session = self.sessions.pop(session_id, None)
         if session:
             session["stop_event"].set()
-            self._remove_temp_files(session)
+            session["cleanup_on_exit"] = True
+            if not session.get("is_task_active", False):
+                self._remove_temp_files(session)
             session["analyzer"] = None
             logger.info(f"Released video session {session_id}")
 
@@ -290,7 +300,7 @@ class VideoInferenceService:
         try:
             while not session["stop_event"].is_set():
                 try:
-                    frame_bytes = await asyncio.wait_for(queue.get(), timeout=1.5)
+                    frame_bytes = await asyncio.wait_for(queue.get(), timeout=0.35)
                 except asyncio.TimeoutError:
                     if session["stop_event"].is_set() or session.get("status") in _FINISHED_STATES:
                         break
@@ -310,12 +320,28 @@ class VideoInferenceService:
         session["stop_event"].set()
         session["status"] = "stopped"
         session["stats"]["status"] = "stopped"
+        session["stats"]["detections"] = []
+        session["stats"]["tubes"] = []
+        session["stats"]["wrapper"] = None
+        session["stats"]["traces"] = []
         session["last_frame_bytes"] = None
         session["last_frame_b64"] = None
         _put_latest(session["queue"], None)
         start_wait = time.time()
         while session.get("is_task_active", False) and time.time() - start_wait < timeout:
             await asyncio.sleep(0.01)
+
+    async def clear_session(self, session_id: str, timeout: float = 3.0) -> None:
+        """Stop, mark for cleanup, delete temp files once released, and remove session."""
+        session = self.sessions.get(session_id)
+        if session:
+            session["cleanup_on_exit"] = True
+            await self.stop_session(session_id, timeout=timeout)
+            if not session.get("is_task_active", False):
+                self._remove_temp_files(session)
+            session["analyzer"] = None
+            with self._sessions_lock:
+                self.sessions.pop(session_id, None)
 
     # ---------------------------------------------------------------- files
     def _remove_temp_files(self, session: Dict[str, Any]) -> None:
@@ -341,14 +367,14 @@ class VideoInferenceService:
             if session:
                 session["trace_px"] = parsed
                 analyzer = session.get("analyzer")
-                if analyzer and hasattr(analyzer, "set_trace_px"):
+                if analyzer and not session.get("is_task_active", False) and hasattr(analyzer, "set_trace_px"):
                     return analyzer.set_trace_px(parsed)
         return parsed
 
     def start_run(self, session_id: str, trace_px: Optional[float] = None) -> int:
         """Begin a new run of this session: stops the previous run, resets stats, new queue."""
         session = self.sessions[session_id]
-        session["run_seq"] += 1
+        session["run_seq"] = session.get("run_seq", 0) + 1
         if trace_px is not None:
             session["trace_px"] = _parse_trace_px(trace_px)
         elif session.get("trace_px") is None:
@@ -389,6 +415,7 @@ class VideoInferenceService:
             session["stats"]["original_filename"] = original_filename
 
         loop = asyncio.get_running_loop()
+        session["loop"] = loop
         await loop.run_in_executor(
             self._ml_executor, self._run_video_job,
             session_id, run_seq, temp_file_path, original_filename, loop,
@@ -448,7 +475,7 @@ class VideoInferenceService:
                     logger.info(f"Re-applied {len(session['roi_points'])}-point ROI to session {session_id}")
                 except Exception as e:
                     logger.warning(f"Failed to re-apply ROI for session {session_id}: {e}")
-            if session.get("trace_px") is not None:
+            if hasattr(analyzer, "set_trace_px"):
                 analyzer.set_trace_px(session.get("trace_px"))
             session["analyzer"] = analyzer
 
@@ -492,12 +519,17 @@ class VideoInferenceService:
             writer_thread = None
             if writer is not None:
                 def _writer_worker():
-                    while True:
-                        item = writer_queue.get()
+                    while not stop_event.is_set():
+                        try:
+                            item = writer_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            continue
                         if item is None:
+                            writer_queue.task_done()
                             break
                         try:
-                            writer.write(item)
+                            if not stop_event.is_set():
+                                writer.write(item)
                         except Exception as w_err:
                             logger.warning(f"Session {session_id}: writer worker error: {w_err}")
                         finally:
@@ -527,8 +559,11 @@ class VideoInferenceService:
                     continue
 
                 try:
+                    current_trace_px = session.get("trace_px")
+                    if getattr(getattr(analyzer, "cfg", None), "trace_px", None) != current_trace_px:
+                        analyzer.set_trace_px(current_trace_px)
                     last_stats = analyzer.infer(
-                        frame, frame_number, annotate=writer is not None, trace_px=session.get("trace_px")
+                        frame, frame_number, annotate=writer is not None, trace_px=current_trace_px
                     )   # <- the ONE ML call
                 except Exception as frame_err:
                     raise RuntimeError(f"Inference failed on frame {frame_number}: {frame_err}") from frame_err
@@ -588,17 +623,32 @@ class VideoInferenceService:
                 except Exception as enc_err:
                     logger.warning(f"Session {session_id}: could not encode frame {frame_number}: {enc_err}")
 
-            # Flush and release the background video writer
+            # Flush and release the background video writer.
+            # On natural EOF, drain all queued frames so the saved mp4 is complete.
+            # On stop/clear, discard buffered frames immediately so Clear/Stop never stalls.
             if writer_thread is not None:
                 try:
-                    while writer_thread.is_alive():          # let the encoder drain every queued frame
+                    if stop_event.is_set():
+                        while not writer_queue.empty():
+                            try:
+                                writer_queue.get_nowait()
+                                writer_queue.task_done()
+                            except queue.Empty:
+                                break
+                    while writer_thread.is_alive():
                         try:
-                            writer_queue.put(None, timeout=0.5)
+                            writer_queue.put(None, timeout=0.2)
                             break
                         except queue.Full:
+                            if stop_event.is_set():
+                                try:
+                                    writer_queue.get_nowait()
+                                    writer_queue.task_done()
+                                except queue.Empty:
+                                    pass
                             continue
-                    writer_thread.join(timeout=120.0)
-                    if writer_thread.is_alive():
+                    writer_thread.join(timeout=2.0 if stop_event.is_set() else 120.0)
+                    if writer_thread.is_alive() and not stop_event.is_set():
                         logger.warning(f"Session {session_id}: video encoder still busy after 120 s; output may be cut short")
                 except Exception as flush_err:
                     logger.warning(f"Session {session_id}: writer flush warning: {flush_err}")
@@ -650,6 +700,8 @@ class VideoInferenceService:
                     pass
             if writer is not None:
                 writer.release()
+            if session.get("cleanup_on_exit"):
+                self._remove_temp_files(session)
             session["analyzer"] = None
             analyzer = last_stats = None                      # drop our references to the model
             if owns_analyzer:

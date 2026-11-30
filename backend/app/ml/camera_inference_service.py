@@ -30,6 +30,7 @@ from .tube_analyzer import (
     get_shared_analyzer,
     set_shared_analyzer,
     _parse_trace_px,
+    get_config_trace_px,
 )
 
 logger = setup_logger("tube-camera-inference")
@@ -70,21 +71,14 @@ def _set_camera_analyzer(analyzer: TubeAnalyzer) -> None:
 _prewarm_lock = threading.Lock()
 _model_prewarmed: bool = False
 
-def _get_config_trace_px() -> float:
-    try:
-        import yaml
-        from app.ml.tube_analyzer import CONFIG_PATH
-        if os.path.exists(CONFIG_PATH):
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = yaml.safe_load(f) or {}
-            val = cfg.get("trace_px")
-            if val is not None:
-                return float(val)
-    except Exception:
-        pass
-    return 100.0
-
+_get_config_trace_px = get_config_trace_px
 _global_trace_px: Optional[float] = _get_config_trace_px()
+_trace_px_overridden: bool = False
+
+
+def get_effective_trace_px() -> Optional[float]:
+    """Return the active camera trace_px (explicit override if set, else config.yaml/35.0)."""
+    return _global_trace_px if _trace_px_overridden else _get_config_trace_px()
 
 
 def prewarm_camera_model() -> None:
@@ -216,7 +210,7 @@ def _get_or_create_camera_session(session_id: str, model_path: Optional[str] = N
                 _shared_camera_analyzer.set_roi(_global_roi_points, _global_roi_frame_size)
             except Exception as e:
                 logger.warning(f"Stored ROI invalid: {e}")
-        current_trace_px = _global_trace_px if _global_trace_px is not None else _get_config_trace_px()
+        current_trace_px = get_effective_trace_px()
         if hasattr(_shared_camera_analyzer, "set_trace_px"):
             _shared_camera_analyzer.set_trace_px(current_trace_px)
 
@@ -339,7 +333,14 @@ def analyze_camera_frame(
             return _error_stats(session_id, "Camera session was closed", session["frames_processed"]), frame
 
         frame_number = frame_seq if frame_seq is not None else (session["frames_processed"] + 1)
-        trace_px = kwargs.get("trace_px") if kwargs.get("trace_px") is not None else (session.get("trace_px") or _global_trace_px or _get_config_trace_px())
+        if kwargs.get("trace_px") is not None:
+            trace_px = _parse_trace_px(kwargs.get("trace_px"))
+        elif "trace_px" in session:
+            trace_px = session["trace_px"]
+        else:
+            trace_px = get_effective_trace_px()
+        if getattr(getattr(analyzer, "cfg", None), "trace_px", None) != trace_px and hasattr(analyzer, "set_trace_px"):
+            analyzer.set_trace_px(trace_px)
         try:
             stats = analyzer.infer(
                 frame, frame_number, annotate=annotate, depth=depth_frame, trace_px=trace_px
@@ -436,21 +437,34 @@ def update_camera_calibration(camera_matrix: Any, calib_width: int, calib_height
 
 def set_camera_trace_px(session_id: Optional[str] = None, trace_px: Optional[float] = None) -> Optional[float]:
     """Dynamically update wrapper trace pixel distance for live camera sessions."""
-    global _global_trace_px
+    global _global_trace_px, _trace_px_overridden
     # Parsing and validation is owned by _parse_trace_px (single source of truth).
     parsed = _parse_trace_px(trace_px)
     _global_trace_px = parsed
+    _trace_px_overridden = True
     with _sessions_lock:
         if session_id and session_id in _sessions:
             targets = [_sessions[session_id]]
         else:
             targets = list(_sessions.values())
+    updated_shared = False
     for s in targets:
         s["trace_px"] = parsed
-        analyzer = s.get("analyzer")
-        if isinstance(analyzer, TubeAnalyzer):
-            analyzer.set_trace_px(parsed)
-    if _shared_camera_analyzer is not None and hasattr(_shared_camera_analyzer, "set_trace_px"):
+        inference_lock = s.get("inference_lock")
+        if inference_lock:
+            with inference_lock:
+                analyzer = s.get("analyzer")
+                if isinstance(analyzer, TubeAnalyzer):
+                    analyzer.set_trace_px(parsed)
+                    if analyzer is _shared_camera_analyzer:
+                        updated_shared = True
+        else:
+            analyzer = s.get("analyzer")
+            if isinstance(analyzer, TubeAnalyzer):
+                analyzer.set_trace_px(parsed)
+                if analyzer is _shared_camera_analyzer:
+                    updated_shared = True
+    if not updated_shared and _shared_camera_analyzer is not None and hasattr(_shared_camera_analyzer, "set_trace_px"):
         _shared_camera_analyzer.set_trace_px(parsed)
     return parsed
 

@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type MutableRefObject } from 'react';
 import type { StreamSourceType, LogEntry } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
 import { resetBBoxCache } from '../utils/mlDataMapper';
-import { loadSessionState, saveSessionState, clearSessionState } from '../utils/sessionPersistence';
+import { loadSessionState, saveSessionState, clearVideoSessionState } from '../utils/sessionPersistence';
 
 export function useVideoPipeline({
   showToast,
@@ -16,7 +16,9 @@ export function useVideoPipeline({
   setFps,
   setCameraStartingState,
   setSourceType,
-  setIsStarting
+  setIsStarting,
+  setLastVideoFrame,
+  pendingBackendResetRef,
 }: {
   showToast: (type: 'error' | 'success' | 'info', message: string) => void;
   addLog: (message: string, level?: LogEntry['level']) => void;
@@ -29,6 +31,8 @@ export function useVideoPipeline({
   setCameraStartingState: (state: any) => void;
   setSourceType: (type: StreamSourceType) => void;
   setIsStarting: (starting: boolean) => void;
+  setLastVideoFrame?: (frame: string | undefined) => void;
+  pendingBackendResetRef?: MutableRefObject<Promise<void> | null>;
 }) {
   const _session = loadSessionState();
   const [customVideoUrl, setCustomVideoUrl] = useState<string | undefined>(_session?.customVideoUrl);
@@ -77,7 +81,9 @@ export function useVideoPipeline({
     setAutoStartRecordedInference(true);
     setCameraStartingState('ready');
 
-    // Clean slate: clear prior detections, frame counts, and stats for the new video
+    // Clean slate: clear prior detections, frame counts, preview, and stats for the new video
+    setLastVideoFrame?.(undefined);
+    setVideoDimensions(null);
     setTubes([]);
     setFramesProcessed(0);
     setFps(0);
@@ -94,24 +100,24 @@ export function useVideoPipeline({
   };
 
   const handleClearVideo = () => {
-    // If backend video was running, signal stop and clear temporary session files
-    if (videoSessionId) {
-      fetch(`${getApiBaseUrl()}/video/clear/${videoSessionId}`, { method: 'POST' })
-        .catch(() => {});
-    }
+    setAutoStartRecordedInference(false);
+    setInitialUploadFile(undefined);
     setCustomVideoUrl(undefined);
     setLocalPreviewUrl(undefined);
     setVideoSessionId(null);
     setCustomVideoName(undefined);
-    clearSessionState();
+    setVideoDimensions(null);
+    setLastVideoFrame?.(undefined);
+    clearVideoSessionState();
     setSourceType('uploaded-video');
     setIsRunning(false);
+    setIsStarting(false);
     setTubes([]);
     setFramesProcessed(0);
     setFps(0);
+    useInferenceStore.getState().setVideoLoading(false);
     useInferenceStore.getState().resetStats();
-    showToast('info', 'Video cleared.');
-    addLog('Reset video canvas and cleared all detections.', 'info');
+    resetBBoxCache();
   };
 
   const startVideoInference = async (customSessionId?: string) => { 
@@ -138,7 +144,14 @@ export function useVideoPipeline({
     resetBBoxCache();
     setIsStarting(true);
     try {
-      const response = await fetch(`${getApiBaseUrl()}/video/start/${sid}`, { method: 'POST' });
+      if (pendingBackendResetRef?.current) {
+        await pendingBackendResetRef.current.catch(() => {});
+      }
+      const tracePx = useInferenceStore.getState().tracePx;
+      const response = await fetch(
+        `${getApiBaseUrl()}/video/start/${sid}?trace_px=${encodeURIComponent(tracePx)}`,
+        { method: 'POST' }
+      );
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.detail || body.message || 'Unable to start inference');

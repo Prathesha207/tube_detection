@@ -429,7 +429,7 @@ async def _ensure_session_exists(session_id: str):
         with ml_inference_service._sessions_lock:
             session = ml_inference_service.sessions.get(session_id)
             if not session:
-                from app.ml.video_inference_service import new_stats
+                from app.ml.video_inference_service import new_stats, _get_config_trace_px
                 session = {
                     "status": "ready",
                     "queue": asyncio.Queue(maxsize=2),
@@ -441,6 +441,8 @@ async def _ensure_session_exists(session_id: str):
                     "stats": new_stats(session_id=session_id, original_filename=orig_fn,
                                        total_frames=0, progress=0.0),
                     "stop_event": threading.Event(),
+                    "run_seq": 0,
+                    "trace_px": _get_config_trace_px(),
                 }
                 ml_inference_service.sessions[session_id] = session
         if session:
@@ -477,10 +479,12 @@ async def start_video_inference(
         if not session:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
         
-        # If an active background task is currently running, await stopping it so _gpu_lock is released
+        # Stop any previously active video session so the new run starts immediately without queueing behind it
+        await ml_inference_service.stop_other_sessions(exclude_session_id=session_id, timeout=3.0)
+
+        # If an active background task is currently running on this session, await stopping it first
         if session.get("is_task_active", False):
-            await ml_inference_service.stop_session(session_id, timeout=2.5)
-            # Wait up to 3s for the old task to fully exit and release _gpu_lock
+            await ml_inference_service.stop_session(session_id, timeout=3.0)
             import time as _time
             _deadline = _time.time() + 3.0
             while session.get("is_task_active", False) and _time.time() < _deadline:
@@ -589,11 +593,7 @@ async def stop_video(session_id: str):
 @router.post("/clear/{session_id}")
 async def clear_video_session(session_id: str):
     try:
-        session = ml_inference_service.sessions.get(session_id)
-        if session:
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-        ml_inference_service.clear_session_files(session_id)
-        ml_inference_service.sessions.pop(session_id, None)
+        await ml_inference_service.clear_session(session_id, timeout=3.0)
         return {"status": "cleared", "session_id": session_id}
     except HTTPException:
         raise
@@ -605,17 +605,7 @@ async def clear_video_session(session_id: str):
 @router.post("/reset/{session_id}")
 async def reset_video_session(session_id: str):
     try:
-        session = ml_inference_service.sessions.get(session_id)
-        if session:
-            # 1. Stop the task fully and await it (bounded -- see stop_session docstring)
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-            # 2. Release resources natively
-            session["analyzer"] = None
-        
-        # 3. Clear temp files
-        ml_inference_service.clear_session_files(session_id)
-        # 4. Remove session from memory
-        ml_inference_service.sessions.pop(session_id, None)
+        await ml_inference_service.clear_session(session_id, timeout=3.0)
         return {"status": "reset", "session_id": session_id}
     except HTTPException:
         raise

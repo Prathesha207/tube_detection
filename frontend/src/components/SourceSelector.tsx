@@ -2,6 +2,10 @@ import React from 'react';
 import { StreamSourceType } from '../types';
 import { Video, Camera, Play, Square, Loader2, Trash2, Disc, Clock } from 'lucide-react';
 import { useInferenceStore } from '../store/inferenceStore';
+import { NumberStepper } from './ui';
+import { getApiBaseUrl } from '../lib/api';
+import { cameraService } from './service/cameraService';
+import { DEFAULT_TRACE_PX, MIN_TRACE_PX, MAX_TRACE_PX } from '../utils/constants';
 
 const formatTime = (totalSeconds: number = 0) => {
   const mins = Math.floor(totalSeconds / 60);
@@ -43,6 +47,7 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
   onOpenSettings: _onOpenSettings,
   customVideoName,
   customVideoUrl,
+  videoSessionId,
   hasActiveVideo = false,
   onClearCustomVideo,
   isRunning = false,
@@ -64,7 +69,46 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
   const isVideoLoading = useInferenceStore((state) => state.isVideoLoading);
   const storeHeads = useInferenceStore((state) => state.stats.heads_count ?? 0);
   const storeTails = useInferenceStore((state) => state.stats.tails_count ?? 0);
+  const tracePx = useInferenceStore((state) => state.tracePx);
+  const setTracePx = useInferenceStore((state) => state.setTracePx);
   const [isStreamBusy, setIsStreamBusy] = React.useState(false);
+
+  const isVideoMode = sourceType === 'sample-pond' || sourceType === 'uploaded-video';
+  const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
+  const lastSyncedTraceRef = React.useRef<{ running: boolean; tracePx: number }>({
+    running: isRunning,
+    tracePx,
+  });
+
+  // Sync live trace_px adjustments immediately to the active backend session
+  React.useEffect(() => {
+    if (!isRunning) {
+      lastSyncedTraceRef.current = { running: false, tracePx };
+      return;
+    }
+    if (!lastSyncedTraceRef.current.running) {
+      // Transitioned to running: start endpoint already sent tracePx
+      lastSyncedTraceRef.current = { running: true, tracePx };
+      return;
+    }
+    if (lastSyncedTraceRef.current.tracePx === tracePx) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      lastSyncedTraceRef.current = { running: true, tracePx };
+      if (isCameraMode) {
+        cameraService.setTracePx(tracePx).catch(() => {});
+      } else if (isVideoMode && videoSessionId) {
+        fetch(
+          `${getApiBaseUrl()}/video/trace_px/${videoSessionId}?trace_px=${encodeURIComponent(tracePx)}`,
+          { method: 'POST' }
+        ).catch(() => {});
+      }
+    }, 150);
+
+    return () => clearTimeout(timer);
+  }, [tracePx, isRunning, isCameraMode, isVideoMode, videoSessionId]);
 
   const handleSourceClick = (targetType: StreamSourceType) => {
     if (isRunning) return;
@@ -75,15 +119,13 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
     }
   };
 
-  const isVideoMode = sourceType === 'sample-pond' || sourceType === 'uploaded-video';
-  const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
   // Always show controls in video mode; in camera mode show if hardware is online
   const hasMediaToPlay = (isCameraMode && isCameraConnected) || isVideoMode;
   const isBackendStream = Boolean(customVideoUrl && customVideoUrl.includes('/video/stream/'));
 
   return (
     <div className="w-full flex-shrink-0">
-      <div className="flex flex-row items-center justify-between gap-1.5 sm:gap-4 p-1.5 sm:p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-color)] shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-4 p-1.5 sm:p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-color)] shadow-sm">
 
         {/* Source Toggle Pills */}
         <div className="flex bg-[var(--bg-card-subtle)] p-0.5 sm:p-1 rounded-xl border border-[var(--border-color)] flex-shrink-0">
@@ -118,8 +160,8 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
           </button>
         </div>
 
-        {/* Global Tube Ends Count & Stream Controls */}
-        <div className="flex items-center justify-end gap-1.5 sm:gap-4 flex-shrink-0 ml-auto">
+        {/* Global Tube Ends Count, Trace Input & Stream Controls */}
+        <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-3 flex-shrink-0 ml-auto">
           {/* Tube Ends Counter */}
           <div className="flex items-center gap-2 sm:gap-3 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-color)]">
             <div className="flex items-center gap-1.5">
@@ -133,6 +175,26 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
               <span className="text-[10px] sm:text-xs font-semibold text-[var(--text-secondary)]">Tails:</span>
               <span className="text-xs sm:text-sm font-bold font-mono text-[var(--text-primary)]">{storeTails}</span>
             </div>
+          </div>
+
+          {/* Wrapper Trace Distance Input (default 35px, increment up to 100px) */}
+          <div
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 h-8 sm:h-9 rounded-xl bg-[var(--bg-card-subtle)] border border-[var(--border-color)]"
+            title={`Trace length along tube out of wrapper in pixels (default: ${DEFAULT_TRACE_PX}px, range: ${MIN_TRACE_PX}–${MAX_TRACE_PX}px)`}
+          >
+            <span className="text-[10px] sm:text-xs font-semibold text-[var(--text-secondary)] whitespace-nowrap">
+              Trace:
+            </span>
+            <NumberStepper
+              value={tracePx}
+              onChange={setTracePx}
+              min={MIN_TRACE_PX}
+              max={MAX_TRACE_PX}
+              step={1}
+              size="sm"
+              suffix="px"
+              ariaLabel="Trace pixels"
+            />
           </div>
 
           {/* Stream Play/Stop Controls */}

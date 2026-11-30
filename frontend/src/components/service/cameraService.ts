@@ -1,4 +1,5 @@
 import { api } from "../../lib/api";
+import { DEFAULT_TRACE_PX, MIN_TRACE_PX, MAX_TRACE_PX } from "../../utils/constants";
 
 export interface CameraData {
   id?: number;
@@ -82,13 +83,21 @@ export const cameraService = {
   },
 
   async startLiveInference(sessionId: string = "live", tracePx?: number | null) {
-    const payload = { trace_px: tracePx != null && tracePx > 0 ? tracePx : 100 };
+    const effectiveTracePx =
+      tracePx != null && Number.isFinite(tracePx) && tracePx > 0
+        ? Math.min(MAX_TRACE_PX, Math.max(MIN_TRACE_PX, Math.round(tracePx)))
+        : DEFAULT_TRACE_PX;
+    const payload = { trace_px: effectiveTracePx };
     const res = await api.post(`/oak/inference/start/${sessionId}`, payload);
     return res.data;
   },
 
   async setTracePx(tracePx?: number | null) {
-    const res = await api.post(`/oak/trace_px${tracePx != null && tracePx > 0 ? `?trace_px=${tracePx}` : ''}`);
+    const effectiveTracePx =
+      tracePx != null && Number.isFinite(tracePx) && tracePx > 0
+        ? Math.min(MAX_TRACE_PX, Math.max(MIN_TRACE_PX, Math.round(tracePx)))
+        : DEFAULT_TRACE_PX;
+    const res = await api.post(`/oak/trace_px?trace_px=${effectiveTracePx}`);
     return res.data;
   },
 

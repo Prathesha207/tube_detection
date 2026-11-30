@@ -1,5 +1,13 @@
 import { create } from 'zustand';
 import type { TubeDetection, TubeMask, TubeWrapper, TubeTrace } from '../types';
+import { DEFAULT_TRACE_PX, MIN_TRACE_PX, MAX_TRACE_PX } from '../utils/constants';
+import { loadSessionState, saveSessionState } from '../utils/sessionPersistence';
+
+export function clampTracePx(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_TRACE_PX;
+  return Math.min(MAX_TRACE_PX, Math.max(MIN_TRACE_PX, Math.round(num)));
+}
 
 export type { TubeDetection, TubeWrapper, TubeTrace };
 export type Detection = TubeDetection;
@@ -52,6 +60,8 @@ export interface InferenceStats {
 interface InferenceStoreState {
   stats: InferenceStats;
   isVideoLoading: boolean;
+  tracePx: number;
+  setTracePx: (px: number) => void;
   setVideoLoading: (loading: boolean) => void;
   setStats: (newStats: Partial<InferenceStats> & Record<string, any>) => void;
   replaceStats: (stats: InferenceStats) => void;
@@ -90,6 +100,12 @@ const initialStats: InferenceStats = {
 export const useInferenceStore = create<InferenceStoreState>((set) => ({
   stats: initialStats,
   isVideoLoading: false,
+  tracePx: clampTracePx(loadSessionState()?.tracePx ?? DEFAULT_TRACE_PX),
+  setTracePx: (px) => {
+    const next = clampTracePx(px);
+    saveSessionState({ tracePx: next });
+    set({ tracePx: next });
+  },
   isRecording: false,
   setIsRecording: (recording) => set({ isRecording: recording }),
   setVideoLoading: (loading) => set({ isVideoLoading: loading }),

@@ -728,9 +728,9 @@ def set_oak_trace_px(trace_px: Optional[float] = Query(None)):
 @router.post("/inference/start/{session_id}")
 async def start_inference(session_id: str, body: InferenceStartBody = InferenceStartBody()):
     try:
-        from app.ml.camera_inference_service import set_camera_trace_px, _get_config_trace_px
-        trace_val = body.trace_px if body.trace_px is not None else _get_config_trace_px()
-        set_camera_trace_px(session_id=session_id, trace_px=trace_val)
+        from app.ml.camera_inference_service import set_camera_trace_px, get_effective_trace_px
+        trace_val = body.trace_px if body.trace_px is not None else get_effective_trace_px()
+        applied_trace_px = set_camera_trace_px(session_id=session_id, trace_px=trace_val)
         # If camera device is not running and offline is False, auto-start camera
         if not body.offline and not oak_camera_service._is_running:
             try:
@@ -769,6 +769,8 @@ async def start_inference(session_id: str, body: InferenceStartBody = InferenceS
                 folder_path=body.folderPath,
             )
         )
+        if isinstance(result, dict):
+            result = {**result, "trace_px": applied_trace_px}
         return result
     except HTTPException:
         raise

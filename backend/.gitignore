@@ -47,7 +47,7 @@ FailedFrames/
 # ML / AI Models
 # =========================
 *.pt
-!app/ml/model/best.pt
+!app/ml/model/*.pt
 !app/ml/test_inference/tube_pt/*.pt
 !app/ml/test_inference/tube_pt/bad_pt/*.pt
 !app/ml/test_inference/tube_pt/sona_pt/*.pt

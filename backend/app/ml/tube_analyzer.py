@@ -485,6 +485,8 @@ class TubeAnalyzer:
         ``vars(HeadTailAnalyzer(config).cfg)`` from the CLI side when two runs disagree."""
         # d = {k: getattr(self.cfg, k, None) for k in _SETTINGS_TO_REPORT}
         d = dict(vars(self.cfg))
+        if "pipeline" in d:
+            d["video_pipeline"] = d["pipeline"]
         d["pipeline"] = dict(WHEEL_INFO)
         d["roi_active"] = self.roi is not None
         return d

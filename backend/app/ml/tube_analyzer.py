@@ -149,8 +149,17 @@ def cuda_is_available() -> bool:
             return False
         probe = torch.ones((1,), device="cuda:0")
         _ = probe + 1
+        conv_probe = torch.nn.Conv2d(3, 4, 3, padding=1).to("cuda:0")
+        _ = conv_probe(torch.zeros((1, 3, 16, 16), device="cuda:0"))
+        try:
+            import torchvision
+            boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 9.0, 9.0]], device="cuda:0")
+            scores = torch.tensor([0.9, 0.8], device="cuda:0")
+            _ = torchvision.ops.nms(boxes, scores, 0.5)
+        except ImportError:
+            pass
         torch.cuda.synchronize(0)
-        del probe
+        del probe, conv_probe
         # NOTE: cudnn.benchmark is deliberately NOT switched on. With benchmark=True cuDNN
         # picks the fastest convolution algorithm per input shape, and the choice can differ
         # between runs/processes. Different algorithms give slightly different float results,

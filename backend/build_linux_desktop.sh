@@ -206,8 +206,10 @@ if [[ ("$USE_CUDA" == "1" || "$USE_CUDA" == "auto") && "$HAS_NVIDIA_GPU" == "1" 
     fi
   fi
 
-  # Final safeguard: ensure host CUDA torch is not shadowed
-  clean_venv_torch
+  # Final safeguard: ensure host CUDA torch is not shadowed when using host Python
+  if "$PYTHON_EXEC" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+    clean_venv_torch
+  fi
 else
   echo "Building with CPU-compatible PyTorch (USE_CUDA=$USE_CUDA)."
   python -m pip install -r "$BACKEND_DIR/requirements.txt"

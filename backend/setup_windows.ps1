@@ -280,9 +280,16 @@ except Exception as e:
 $TorchVisionCheck = try {
     & $VenvPython -c "
 try:
-    import torchvision, importlib.metadata
+    import torch, torchvision, importlib.metadata
     _ = importlib.metadata.version('torchvision')
-    print('TV_OK')
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0]], device='cuda:0')
+        scores = torch.tensor([0.9], device='cuda:0')
+        _ = torchvision.ops.nms(boxes, scores, 0.5)
+        torch.cuda.synchronize(0)
+        print('TV_CUDA_OK|' + torchvision.__version__)
+    else:
+        print('TV_OK|' + torchvision.__version__)
 except Exception:
     pass
 " 2>$null
@@ -335,7 +342,7 @@ if ($HasNvidia) {
         if ($CudaIndex -match '/(cu\d+)$') { $TargetCuda = $Matches[1] }
     }
 
-    $HasTargetCudaTorch = ($TorchCheck -like 'CUDA_OPERATIONAL|*') -and ($TorchCheck -match [regex]::Escape($TargetCuda)) -and ($TorchVisionCheck -eq 'TV_OK')
+    $HasTargetCudaTorch = ($TorchCheck -like 'CUDA_OPERATIONAL|*') -and ($TorchCheck -match [regex]::Escape($TargetCuda)) -and ($TorchVisionCheck -like 'TV_CUDA_OK|*') -and ($TorchVisionCheck -match [regex]::Escape($TargetCuda))
     if ($HasTargetCudaTorch) {
         Write-Host "[OK] PyTorch ($TargetCuda) and torchvision are already installed and operational on $GpuName." -ForegroundColor Green
     } else {
@@ -345,7 +352,7 @@ if ($HasNvidia) {
             throw "Failed to install CUDA $TargetCuda PyTorch and torchvision from $CudaIndex."
         }
     }
-} elseif (($TorchCheck -like 'CPU_OPERATIONAL|*') -and ($TorchVisionCheck -eq 'TV_OK')) {
+} elseif (($TorchCheck -like 'CPU_OPERATIONAL|*') -and ($TorchVisionCheck -like 'TV_OK|*')) {
     Write-Host "[OK] CPU PyTorch and torchvision are already installed and operational for CPU inference." -ForegroundColor Green
 } else {
     Write-Host "[INFO] No NVIDIA GPU hardware detected on this PC. Installing CPU-only PyTorch and torchvision FIRST..." -ForegroundColor Cyan
@@ -364,7 +371,7 @@ Write-Host "[4/7] Installing backend requirements and verifying hardware acceler
 $BackendCheck = try {
     & $VenvPython -c "
 import importlib.util as u, importlib.metadata as md
-pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'yaml', 'torch', 'torchvision', 'skimage', 'sympy']
+pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'yaml', 'torch', 'torchvision', 'skimage', 'sympy', 'matplotlib', 'psutil']
 ok = all(u.find_spec(p) is not None for p in pkgs)
 if ok:
     uv = tuple(int(x) for x in md.version('ultralytics').split('.')[:3])
@@ -372,36 +379,82 @@ if ok:
 print('INSTALLED' if ok else 'MISSING')
 " 2>$null
 } catch { 'MISSING' }
-if ($BackendCheck -eq 'INSTALLED') {
-    Write-Host "[OK] Backend dependencies (including PyTorch & torchvision) are already installed. (Skipping requirements reinstall)." -ForegroundColor Green
-} else {
-    Write-Host "Installing backend requirements (after CUDA PyTorch)..."
-    $ReqFile = Join-Path $BackendDir 'requirements.txt'
-    if (Test-Path $ReqFile) {
-        if ($HasNvidia) {
-            & $VenvPython -m pip install --prefer-binary --extra-index-url $CudaIndex -r $ReqFile
-        } else {
-            & $VenvPython -m pip install --prefer-binary -r $ReqFile
+function Install-BackendRequirementsSafe {
+    param(
+        [string]$PyExe,
+        [string]$ReqPath,
+        [string]$ExtraIndexUrl = ''
+    )
+    if (-not (Test-Path $ReqPath)) { return }
+    # Pin the exact installed torch/torchvision versions via -c and filter them out of
+    # requirements.txt so PyPI CPU wheels (e.g. torch 2.15.0) can never overwrite cu128,
+    # while ultralytics still installs its other runtime deps (matplotlib, psutil, etc.).
+    $FilteredReq = Join-Path $env:TEMP ("vision_monitor_req_" + [guid]::NewGuid().ToString("N") + ".txt")
+    $ConstraintFile = Join-Path $env:TEMP ("vision_monitor_constraints_" + [guid]::NewGuid().ToString("N") + ".txt")
+    try {
+        Get-Content -LiteralPath $ReqPath | Where-Object {
+            $_ -notmatch '^\s*(torch|torchvision)\b'
+        } | Set-Content -LiteralPath $FilteredReq -Encoding UTF8
+
+        $PinnedTorch = & $PyExe -c "
+import importlib.metadata as md
+for pkg in ('torch', 'torchvision'):
+    try:
+        print(f'{pkg}=={md.version(pkg)}')
+    except Exception:
+        pass
+" 2>$null
+        Set-Content -LiteralPath $ConstraintFile -Value $PinnedTorch -Encoding UTF8
+
+        $PipArgs = @('-m', 'pip', 'install', '--prefer-binary')
+        if ($ExtraIndexUrl) {
+            $PipArgs += @('--extra-index-url', $ExtraIndexUrl)
         }
+        if ($PinnedTorch) {
+            $PipArgs += @('-c', $ConstraintFile)
+        }
+        $PipArgs += @('-r', $FilteredReq)
+        & $PyExe @PipArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "Failed to install Python requirements from $ReqFile."
+            throw "Failed to install Python requirements from $ReqPath."
         }
+    } finally {
+        Remove-Item -LiteralPath $FilteredReq -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $ConstraintFile -Force -ErrorAction SilentlyContinue
     }
 }
 
-# Strict verification: verify that torchvision metadata is functional right now
+$ReqFile = Join-Path $BackendDir 'requirements.txt'
+if ($BackendCheck -eq 'INSTALLED') {
+    Write-Host "[OK] Backend dependencies (including PyTorch & torchvision) are already installed. (Skipping requirements reinstall)." -ForegroundColor Green
+} else {
+    Write-Host "Installing backend requirements (preserving installed PyTorch & torchvision)..."
+    Install-BackendRequirementsSafe -PyExe $VenvPython -ReqPath $ReqFile -ExtraIndexUrl $(if ($HasNvidia) { $CudaIndex } else { '' })
+}
+
+# Strict verification: verify that torchvision metadata & CUDA ops are functional right now
 $TorchVisionVerify = try {
     & $VenvPython -c "
 import torch, torchvision, importlib.metadata
 try:
     _ = importlib.metadata.version('torchvision')
+    if '$HasNvidia' == 'True':
+        assert torch.cuda.is_available() and torch.cuda.device_count() > 0, 'CUDA unavailable'
+        assert '$TargetCuda' in torch.__version__, f'Expected $TargetCuda torch, got {torch.__version__}'
+        assert '$TargetCuda' in torchvision.__version__, f'Expected $TargetCuda torchvision, got {torchvision.__version__}'
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 9.0, 9.0]], device='cuda:0')
+        scores = torch.tensor([0.9, 0.8], device='cuda:0')
+        _ = torchvision.ops.nms(boxes, scores, 0.5)
+        conv = torch.nn.Conv2d(3, 4, 3, padding=1).cuda()
+        _ = conv(torch.zeros((1, 3, 16, 16), device='cuda:0'))
+        torch.cuda.synchronize(0)
     print('VERIFIED')
-except Exception:
-    print('FAILED')
+except Exception as e:
+    print('FAILED:' + str(e))
 " 2>$null
 } catch { 'FAILED' }
 if ($TorchVisionVerify -ne 'VERIFIED') {
-    throw "PyTorch / torchvision verification failed: 'torchvision' package metadata is missing or corrupted."
+    throw "PyTorch / torchvision verification failed ($TorchVisionVerify)."
 }
 
 # Confirm GPU hardware acceleration status (after requirements.txt to ensure CUDA torch was not overwritten)
@@ -443,8 +496,7 @@ else:
 " 2>$null
 } catch { 'MISSING' }
 if ($TubeCheck -ne 'INSTALLED') {
-    & $VenvPython -m pip install --prefer-binary -r $ReqFile
-    if ($LASTEXITCODE -ne 0) { throw "Failed to install tube requirements from $ReqFile." }
+    Install-BackendRequirementsSafe -PyExe $VenvPython -ReqPath $ReqFile -ExtraIndexUrl $(if ($HasNvidia) { $CudaIndex } else { '' })
 }
 
 # Automatically install / update head_tail_analyzer wheel from backend/app/ml/whl
@@ -516,11 +568,14 @@ try:
     from head_tail_analyzer import run_video_frames as rvf
     import head_tail_analyzer
     whl_ver = getattr(head_tail_analyzer, '__version__', 'installed')
-    from app.ml.tube_analyzer import TubeAnalyzer, MODEL_PATH
+    from app.ml.tube_analyzer import TubeAnalyzer, MODEL_PATH, cuda_is_available
     if not os.path.isfile(MODEL_PATH):
         print(f'FAIL|Configured model weights not found at {MODEL_PATH}')
         sys.exit(1)
-    print(f'PASS|torch={torch.__version__}|torchvision={tv}|wheel={whl_ver}|model={os.path.basename(MODEL_PATH)}')
+    if '$HasNvidia' == 'True' and not cuda_is_available():
+        print(f'FAIL|NVIDIA GPU detected but TubeAnalyzer.cuda_is_available() returned False (torch={torch.__version__}, torchvision={tv})')
+        sys.exit(1)
+    print(f'PASS|torch={torch.__version__}|torchvision={tv}|cuda={cuda_is_available()}|wheel={whl_ver}|model={os.path.basename(MODEL_PATH)}')
 except Exception as e:
     print(f'FAIL|{e}')
     sys.exit(1)

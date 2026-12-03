@@ -85,7 +85,15 @@ if getattr(sys, "frozen", False):
     )
     existing = [str(p) for p in torch_lib_dirs if p.is_dir()]
     if existing:
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [os.environ.get("LD_LIBRARY_PATH", "")])
+        if sys.platform == "win32":
+            for lib_dir in existing:
+                try:
+                    os.add_dll_directory(lib_dir)
+                except Exception:
+                    pass
+            os.environ["PATH"] = os.pathsep.join(existing + [os.environ.get("PATH", "")])
+        else:
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [os.environ.get("LD_LIBRARY_PATH", "")])
 
 try:
     import torch

@@ -42,10 +42,10 @@ instead of replacing it.
 
 1. Install the generated artifact on a clean machine of the matching platform
    and architecture.
-2. Open Vision AI and wait for the splash screen to close.
+2. Open Vision Monitor and wait for the splash screen to close.
 3. Upload a short video or connect a camera, then confirm analysis completes.
 4. On an NVIDIA target, inspect the backend log or model status and confirm
    CUDA is selected; repeat once without an NVIDIA GPU to confirm CPU fallback.
 
 Release artifacts are intentionally not committed. They are in
-`vision-ai-frontend/dist_app` and can be uploaded by the CI workflow.
+`frontend/dist_app` and can be uploaded by the CI workflow.

@@ -50,6 +50,7 @@ export interface TubeTrace {
   tube_index?: number;
   tube_class?: string;
   tube_color?: string;
+  held?: boolean;
   side?: 'left' | 'right' | 'top' | 'bottom' | string;
   path?: [number, number][];
   path_xyz?: ([number, number, number] | null)[];
@@ -64,6 +65,7 @@ export interface TubeMask {
   class_now?: string;
   class_share?: number;
   held?: boolean;
+  moving?: boolean;
   tube_color?: 'white' | 'blue' | string | null;
   conf?: number;
   bbox?: [number, number, number, number];

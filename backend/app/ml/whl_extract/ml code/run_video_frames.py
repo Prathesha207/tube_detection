@@ -171,7 +171,14 @@ class Profiler:
 PROF = Profiler()
 
 DEFAULTS = {
-    "model_path": None,       # trained YOLO11-seg weights (required)
+    "model_path": None,       # trained YOLO11-seg weights (required). With tube_model_path set,
+                              # this model gives ONLY the heads / tails (where they are)
+    "tube_model_path": None,  # optional 2nd model (e.g. head_white/head_blue/tail_white/tail_blue/
+                              # white_tube/blue_tube/wrapper): gives the tubes + wrapper AND the
+                              # COLOUR of every head/tail of model_path (its coloured end at the same
+                              # spot). Both models load once and run in parallel. None = one model.
+    "color_match": 0.3,       # mask overlap to pair a head/tail with the tube model's coloured end
+    "color_end_conf": 0.25,   # tube model's coloured ends count for COLOUR from this confidence on
     "video": None,            # video file, or "0" for webcam 0 (required)
     "device": "0",            # "0" = first GPU, "cpu" = CPU
     "conf": 0.35,
@@ -219,6 +226,18 @@ DEFAULTS = {
     "tube_match_grow": 15,    # px: masks are grown by this much before matching, so a thin tube that
                               # MOVES (bundle rotated / lifted) still matches its own track
                               # (raise for fast motion; 0 = exact masks)
+    "tube_keep_conf": 0.5,    # hysteresis: a tube that is ALREADY tracked stays as long as the model
+                              # gives it >= this fraction of its class_conf (0.5 x 0.30 = 0.15).
+                              # NEW tubes still need the full class_conf. 1.0 = old behaviour.
+    "trace_still_px": 6,      # trace start moved <= this many px -> scene is still: the trace end is
+                              # the medoid of the last trace_still_frames frames (no jitter).
+                              # Moved more -> history dropped, the new trace is used at once. 0 = off
+    "trace_still_frames": 15,
+    "trace_min_px": 15,       # traces shorter than this (a tube end just peeking out) are dropped
+    "trace_dedupe_px": 10,    # two traces starting this close = the SAME exit: keep the older tube id
+    "tube_hold_still_px": 4,  # tube_hold only while the scene is STILL: tubes moving more than this
+                              # many px per frame (median of all matched tubes, or the lost tube's
+                              # own speed) -> no hold, a lost tube disappears at once (no ghosts)
     "print_frames": True,
     "show_preview": False,
     # ---- drawing (output video / preview) ----
@@ -248,6 +267,8 @@ DEFAULTS = {
     "depth_min_mm": 100,      # raw values outside [min, max] = no depth
     "depth_max_mm": 10000,
     "depth_smooth": 15,       # frames in each track's median X/Y/Z (steadier than one frame)
+    "hide_no_depth": True,    # depth video passed: heads/tails with NO Z (no valid depth there, e.g.
+                              # off the work surface) are not shown / counted. No depth video: all shown
     # ---- tube colour ----
     "tube_color": True,       # label each end blue / white from the saturation inside its mask
     "sat_threshold": 60,      # median HSV saturation above this = blue (pick with check_tube_color.py)
@@ -271,7 +292,7 @@ DEFAULTS = {
     "prefetch": True,         # read the next RGB + depth frame in a background thread
     "profile": False,         # print ms per stage every 30 frames
 }
-PATH_KEYS = ("model_path", "video", "roi_json", "output_video", "latest_json", "history_jsonl",
+PATH_KEYS = ("model_path", "tube_model_path", "video", "roi_json", "output_video", "latest_json", "history_jsonl",
              "summary_json", "depth_video")
 
 ROLES = ("HEAD", "TAIL")
@@ -321,6 +342,8 @@ def load_config(path=None, **overrides):
         raise SystemExit("no model: set model_path in the config or pass --model")
     if not Path(cfg["model_path"]).exists():
         raise SystemExit(f"model not found: {cfg['model_path']}")
+    if cfg["tube_model_path"] and not Path(cfg["tube_model_path"]).exists():
+        raise SystemExit(f"tube_model_path not found: {cfg['tube_model_path']}")
     if not cfg["video"]:
         raise SystemExit("no video: set video in the config or pass --video")
     if not cfg["video"].isdigit() and not Path(cfg["video"]).exists():
@@ -849,7 +872,7 @@ def tube_record(t, k, cfg):
             "conf": round(float(t["conf"]), 3), "bbox": mask_bbox(t["mask"], k, box),
             "polygon": polys[0] if polys else None,      # largest visible part
             "polygons": polys,                            # every visible part (tube hidden in the middle -> 2+)
-            "_small": small, "_alt": t.get("alt", {})}
+            "_small": small, "_alt": t.get("alt", {}), "_weak": bool(t.get("weak"))}
 
 
 class TubeTrack:
@@ -907,6 +930,7 @@ class TubeTracker:
         self.tracks = []
         self.gone = []            # tracks lost for good (still counted in totals)
         self.next_id = 1
+        self.motion = 0.0         # px per frame (full inference px) the tubes moved, median
 
     def update(self, recs, idx, cfg):
         min_frames = max(int(getattr(cfg, "tube_min_frames", 3) or 1), 1)
@@ -936,30 +960,59 @@ class TubeTracker:
                         and iou < 0.6):
                     continue        # other colour BESIDE a sure track = its neighbour, not this tube
                                     # (other colour on the SAME spot = model unsure -> still matches)
+                if r.get("_weak") and t.hits < min_frames:
+                    continue        # low-conf detection: only keeps an already CONFIRMED tube alive
                 if iou >= thr or contain >= 0.8:
                     same = r["class"] == t.cls       # neighbours touch: prefer the same colour
                     pairs.append((iou + (0.5 if same else 0.0), ti, ri))
         used_t, used_r = set(), set()
+        steps = []                             # how far each matched tube moved (scene motion)
         for _, ti, ri in sorted(pairs, reverse=True):
             if ti in used_t or ri in used_r:
                 continue
             used_t.add(ti)
             used_r.add(ri)
-            self.tracks[ti].update(recs[ri], idx)
-        for ri, r in enumerate(recs):
-            if ri not in used_r:
-                self.tracks.append(TubeTrack(self.next_id, r, idx))
-                self.next_id += 1
+            t = self.tracks[ti]
+            prev, prev_seen = t.center, t.last_seen
+            t.update(recs[ri], idx)
+            if prev is not None and t.center is not None and not recs[ri].get("_weak"):
+                steps.append(float(np.linalg.norm(t.center - prev)) / max(idx - prev_seen, 1))
+        if steps:                              # nothing matched (all hidden): keep the last value
+            self.motion = float(np.median(steps)) * TUBE_MATCH_SCALE
+        still_px = float(getattr(cfg, "tube_hold_still_px", 0) or 0)
+        taken = [recs[ri]["_small"] for ri in used_r]
+        for ri in sorted((ri for ri in range(len(recs)) if ri not in used_r),
+                         key=lambda ri: -recs[ri]["conf"]):
+            r = recs[ri]
+            if r.get("_weak"):                 # a weak (low-conf) tube never STARTS a track
+                continue
+            if any(mask_overlap(r["_small"], m)[1] >= 0.5 for m in taken):
+                continue                       # 2nd detection of a tube that already has a track
+                                               # (it used to become a duplicate id on the same tube)
+            self.tracks.append(TubeTrack(self.next_id, r, idx))
+            self.next_id += 1
+            taken.append(r["_small"])
         out = []
+        shown = []                             # small masks already output (older ids first)
         seen_now = [t for t in self.tracks if t.last_seen == idx]
-        for t in self.tracks:
+        for t in sorted(self.tracks, key=lambda t: t.id):
             missed = idx - t.last_seen
             if t.hits < min_frames or missed > hold:
                 continue
-            if missed and any(mask_overlap(t.grown, s.grown)[1] >= 0.3 for s in seen_now):
-                continue                       # a tube seen NOW sits where this one was: no ghost
+            if missed and still_px > 0 and (self.motion > still_px or
+                                            float(np.linalg.norm(t.vel)) * TUBE_MATCH_SCALE > still_px):
+                continue                       # scene (or this tube) is moving: no hold, no ghost
+            if missed and any(mask_overlap(t.small, s.small)[1] >= 0.5 for s in seen_now):
+                continue                       # a tube seen NOW sits ON this one's pixels: no ghost
+                                               # (exact masks: a touching NEIGHBOUR must not kill
+                                               #  the hold - with grown masks it always did)
+            if any(mask_overlap(t.small, m)[1] >= 0.5 for m in shown):
+                continue                       # same pixels as an older tube already shown
+            shown.append(t.small)
             rec = {k: v for k, v in t.rec.items() if not k.startswith("_")}
+            speed = float(np.linalg.norm(t.vel)) * TUBE_MATCH_SCALE
             rec.update({"id": t.id, "class_now": t.rec["class"] if missed == 0 else None,
+                        "moving": bool(still_px > 0 and speed > still_px),   # THIS tube moves
                         "class": t.cls, "class_share": t.share,
                         "tube_color": color_from_name(t.cls), "held": missed > 0})
             out.append(rec)
@@ -987,8 +1040,75 @@ def tube_in_roi(tube, roi):
                for poly in tube["polygons"] for x, y in poly)
 
 
+_POOL = None
+
+
+def _pool():
+    """One background thread, reused every frame: runs the head/tail model while the
+    tube model runs in the calling thread (two models in parallel, not one after another)."""
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ht-predict")
+    return _POOL
+
+
+def _results_iter(results, offsets, h, w, want_masks):
+    """(class id, conf, box in the scaled frame, full-frame bool mask or None) for every
+    detection of a (tiled) prediction."""
+    for r, (ox, oy) in zip(results, offsets):
+        if r.boxes is None or len(r.boxes) == 0:
+            continue
+        xyxy = r.boxes.xyxy.cpu().numpy()
+        cls = r.boxes.cls.cpu().numpy().astype(int)
+        conf = r.boxes.conf.cpu().numpy()
+        ms = (r.masks.data > 0.5).cpu().numpy() if (want_masks and r.masks is not None) else None
+        for j, (b, c, s) in enumerate(zip(xyxy, cls, conf)):
+            full = None
+            if ms is not None:
+                m = ms[j]
+                if ox == 0 and oy == 0 and m.shape == (h, w):
+                    full = m
+                else:
+                    th, tw = min(m.shape[0], h - oy), min(m.shape[1], w - ox)
+                    full = np.zeros((h, w), bool)
+                    full[oy:oy + th, ox:ox + tw] = m[:th, :tw]
+            yield int(c), float(s), [float(b[0] + ox), float(b[1] + oy), float(b[2] + ox),
+                                     float(b[3] + oy)], full
+
+
+def _end_overlap(a, b):
+    """How much two ends cover each other: max(IoU, overlap / smaller) on masks, else boxes."""
+    if box_overlap(a["xyxy"], b["xyxy"])[1] == 0:
+        return 0.0
+    if a.get("mask") is not None and b.get("mask") is not None:
+        return max(mask_overlap(a["mask"], b["mask"]))
+    return max(box_overlap(a["xyxy"], b["xyxy"]))
+
+
+def color_from_tube_model(dets, t_ends, cfg):
+    """Each head/tail (head/tail model) takes the class of the tube model's coloured end at
+    the same spot (same role, best overlap >= color_match): head -> head_blue. Unmatched ends
+    keep their own class name; their colour then comes from saturation (color_source auto)."""
+    thr = float(getattr(cfg, "color_match", 0.3) or 0.0)
+    for d in dets:
+        d["no_model_color"] = True                 # until matched below
+    pairs = sorted(((_end_overlap(d, e), di, ei) for di, d in enumerate(dets)
+                    for ei, e in enumerate(t_ends) if d["role"] == e["role"]), reverse=True)
+    used_d, used_e = set(), set()
+    for sc, di, ei in pairs:
+        if sc < thr or di in used_d or ei in used_e:
+            continue
+        used_d.add(di)
+        used_e.add(ei)
+        d, e = dets[di], t_ends[ei]
+        d["cls_name"], d["cls_color"] = e["cls_name"], color_from_name(e["cls_name"])
+        d["color_conf"] = e["conf"]
+        d["no_model_color"] = False
+
+
 def detect(model, frame, role_ids, cfg, tubing_id=None, lock=None, depth=None, names=None,
-           tubes_out=None, info=None):
+           tubes_out=None, info=None, tube=None):
     """lock: held only around model.predict (a YOLO model must not run two
     predictions at once); the post-processing below runs without it.
     depth: uint16 depth frame aligned to `frame` (or None) -> d["xyz"] per end.
@@ -997,8 +1117,12 @@ def detect(model, frame, role_ids, cfg, tubing_id=None, lock=None, depth=None, n
     its own threshold (class_conf_for).
     tubes_out: a list -> filled with one tube_record() per detected tube (output_tubes);
     with trace_px each record also gets "wrapper_trace" (see wrapper_trace.py).
-    info: a dict -> info["wrapper"] = the wrapper record (or None) when tracing."""
+    info: a dict -> info["wrapper"] = the wrapper record (or None) when tracing.
+    tube: LoadedModel of tube_model_path (or None). Then heads/tails come ONLY from `model`;
+    tubes, wrapper and the colour of each head/tail come from `tube`. Both predict in parallel."""
     t_start = time.perf_counter()
+    if tube is not None and tube.model is model:
+        tube = None                                # same weights twice = one model
     tubing_ids = set(_as_id_list(tubing_id))
     if names is None:
         names = dict(getattr(model, "names", {}) or {})
@@ -1024,59 +1148,95 @@ def detect(model, frame, role_ids, cfg, tubing_id=None, lock=None, depth=None, n
         crops, offsets = [frame], [(0, 0)]
 
     want_trace = bool(getattr(cfg, "trace_px", None)) and tubes_out is not None
-    wrapper_ids = set(wrapper_ids_from_names(names)) if want_trace else set()
+    t_names = tube.names if tube is not None else names           # tubes + wrapper come from here
+    if tube is not None:
+        tubing_ids = set(tube.tubing_ids)
+    wrapper_ids = set(wrapper_ids_from_names(t_names)) if want_trace else set()
     want_width = cfg.width_method != "off"
     want_color = getattr(cfg, "tube_color", False)
     want_tubes = (bool(getattr(cfg, "output_tubes", False)) or want_trace) and tubes_out is not None
     want_polys = bool(getattr(cfg, "output_polygons", False))
     want_masks = (want_width or cfg.draw_masks or depth is not None or want_color
                   or want_tubes or want_polys)
-    classes = (list(role_ids) + (sorted(tubing_ids) if (want_width or want_tubes) else [])
-               + sorted(wrapper_ids))
-    thr = {c: class_conf_for(cfg, names.get(c, str(c)), role_ids.get(c)) for c in classes}
+    keep_f = float(getattr(cfg, "tube_keep_conf", 1.0) or 1.0)
+    want_tube_part = (want_width or want_tubes)
+    imgsz = int(cfg.imgsz or t or 640)
+    half = bool(getattr(cfg, "half", False))
+    if tube is None:                               # ---- one model (unchanged)
+        classes = (list(role_ids) + (sorted(tubing_ids) if want_tube_part else [])
+                   + sorted(wrapper_ids))
+        thr = {c: class_conf_for(cfg, names.get(c, str(c)), role_ids.get(c)) for c in classes}
+        t_role = {}
+    else:                                          # ---- two models
+        classes = list(role_ids)                   # head/tail model: heads + tails only
+        thr = {c: class_conf_for(cfg, names.get(c, str(c)), role_ids.get(c)) for c in classes}
+        t_role = dict(tube.role_ids)               # tube model's head_white / tail_blue ...
+        t_classes = (sorted(tubing_ids) if want_tube_part else []) + sorted(wrapper_ids) + sorted(t_role)
+        t_thr = {c: class_conf_for(cfg, t_names.get(c, str(c)), None) for c in t_classes}
+        ce = float(getattr(cfg, "color_end_conf", 0.25) or 0.0)
+        for c in t_role:
+            t_thr[c] = ce
     t_pred = time.perf_counter()
-    with (lock or nullcontext()):
-        results = model.predict(crops, conf=min(thr.values()), iou=cfg.iou,
-                                classes=classes, imgsz=int(cfg.imgsz or t or 640),
-                                device=cfg.device, retina_masks=want_masks,
-                                half=bool(getattr(cfg, "half", False)), verbose=False)
+
+    def _predict(mdl, lk, cls_list, thr_, tubing_):
+        if not cls_list:
+            return []
+        with (lk or nullcontext()):
+            pc = min([*thr_.values()] + [thr_[c] * keep_f for c in tubing_ if c in thr_])
+            return mdl.predict(crops, conf=pc, iou=cfg.iou, classes=cls_list, imgsz=imgsz,
+                               device=cfg.device, retina_masks=want_masks if tube is None else True,
+                               half=half, verbose=False)
+
+    if tube is None:
+        results, t_results = _predict(model, lock, classes, thr, tubing_ids), []
+    else:                                          # both models at the same time
+        fut = _pool().submit(_predict, model, lock, classes, thr, ())
+        t_results = _predict(tube.model, tube.infer_lock, t_classes, t_thr, tubing_ids)
+        results = fut.result()
     PROF.add("predict", time.perf_counter() - t_pred)
     t_post = time.perf_counter()
-    dets, tub_masks, tubes, wraps = [], [], [], []
-    for r, (ox, oy) in zip(results, offsets):
-        if r.boxes is None or len(r.boxes) == 0:
+    dets, tub_masks, tubes, wraps, t_ends = [], [], [], [], []
+    for c, s, box_s, full in _results_iter(t_results, offsets, h, w, True):   # tube model
+        if c in t_role:
+            if s >= t_thr[c] and (full is None or full.any()):
+                t_ends.append(_det(t_role[c], s, [v / k for v in box_s], full, t_names.get(c, str(c))))
             continue
-        xyxy = r.boxes.xyxy.cpu().numpy()
-        cls = r.boxes.cls.cpu().numpy().astype(int)
-        conf = r.boxes.conf.cpu().numpy()
-        # threshold ON THE GPU, then copy bool (1 byte/px) instead of float32 (4 bytes/px)
-        ms = (r.masks.data > 0.5).cpu().numpy() if (want_masks and r.masks is not None) else None
-        for j, (b, c, s) in enumerate(zip(xyxy, cls, conf)):
-            full = None
-            if ms is not None:                    # tile mask -> full (scaled) frame
-                m = ms[j]
-                if ox == 0 and oy == 0 and m.shape == (h, w):
-                    full = m                      # whole-frame inference: already full size
-                else:
-                    th, tw = min(m.shape[0], h - oy), min(m.shape[1], w - ox)
-                    full = np.zeros((h, w), bool)
-                    full[oy:oy + th, ox:ox + tw] = m[:th, :tw]
-            box_s = [float(b[0] + ox), float(b[1] + oy), float(b[2] + ox), float(b[3] + oy)]
-            if c in wrapper_ids:
-                if full is not None and s >= thr.get(c, cfg.conf) and full.any():
-                    wraps.append((float(s), full))
-                continue
-            if c in tubing_ids:
-                if full is not None and s >= thr.get(c, cfg.conf) and full.any():
+        if c in wrapper_ids:
+            if full is not None and s >= t_thr.get(c, cfg.conf) and full.any():
+                wraps.append((float(s), full))
+            continue
+        if c in tubing_ids:
+            tt = t_thr.get(c, cfg.conf)
+            if full is not None and s >= min(tt * keep_f, tt) and full.any():
+                weak = s < tt
+                if not weak:
                     tub_masks.append(full)
-                    tubes.append({"cls_name": names.get(c, str(c)), "conf": float(s), "mask": full,
-                                  "xyxy": box_s})
-                continue
-            if c not in role_ids or s < thr[c]:
-                continue
-            box = [v / k for v in box_s]          # back to original pixels
-            dets.append(_det(role_ids[c], float(s), box, full, names.get(c, str(c))))
+                tubes.append({"cls_name": t_names.get(c, str(c)), "conf": float(s), "mask": full,
+                              "xyxy": box_s, "weak": weak})
+    if tube is not None:                           # head/tail model: only its ends
+        wrapper_ids, tubing_ids = set(), set()
+    for c, s, box_s, full in _results_iter(results, offsets, h, w, want_masks):
+        if c in wrapper_ids:
+            if full is not None and s >= thr.get(c, cfg.conf) and full.any():
+                wraps.append((float(s), full))
+            continue
+        if c in tubing_ids:
+            tt = thr.get(c, cfg.conf)
+            keep = tt * float(getattr(cfg, "tube_keep_conf", 1.0) or 1.0)
+            if full is not None and s >= min(keep, tt) and full.any():
+                weak = s < tt                  # only allowed to CONTINUE a known tube
+                if not weak:
+                    tub_masks.append(full)        # width measurement: confident tubes only
+                tubes.append({"cls_name": names.get(c, str(c)), "conf": float(s), "mask": full,
+                              "xyxy": box_s, "weak": weak})
+            continue
+        if c not in role_ids or s < thr[c]:
+            continue
+        box = [v / k for v in box_s]          # back to original pixels
+        dets.append(_det(role_ids[c], float(s), box, full, names.get(c, str(c))))
     dets = merge_duplicates(dets, cfg)
+    if tube is not None and t_ends:               # colour of each head/tail from the tube model
+        color_from_tube_model(dets, merge_duplicates(t_ends, cfg), cfg)
     for d in dets:                                # one bbox scan per mask, reused below
         d["mbox"] = mask_box(d["mask"]) if d.get("mask") is not None else None
     if want_tubes:
@@ -1214,16 +1374,25 @@ class Track:
         """Median saturation inside the mask over the last color_window frames."""
         return float(np.median(self.sats)) if self.sats else None
 
+    def _vote_pool(self):
+        """Votes that decide the class: the COLOURED ones (head_blue ...) when the track has
+        any - with two models a frame where the colour model saw nothing votes plain 'head',
+        which must not outvote the colour."""
+        col = {k: v for k, v in self.cls_votes.items() if color_from_name(k)}
+        return col or self.cls_votes
+
     @property
     def cls(self):
         """The class this end is, by confidence-weighted vote over every frame (e.g. head_blue)."""
-        return max(self.cls_votes, key=self.cls_votes.get) if self.cls_votes else None
+        pool = self._vote_pool()
+        return max(pool, key=pool.get) if pool else None
 
     @property
     def cls_share(self):
         """How sure the vote is: share of the winning class (1.0 = always the same class)."""
-        tot = sum(self.cls_votes.values())
-        return round(self.cls_votes[self.cls] / tot, 3) if tot else None
+        pool = self._vote_pool()
+        tot = sum(pool.values())
+        return round(pool[self.cls] / tot, 3) if tot else None
 
     @property
     def color_from(self):
@@ -1253,6 +1422,9 @@ def det_color(d, cfg):
     src = getattr(cfg, "color_source", "auto")
     if src != "saturation" and d.get("cls_color"):
         return d["cls_color"]
+    if d.get("no_model_color"):
+        return None        # two models: the colour model saw no colour this frame -> unknown,
+                           # never a saturation guess that could split the track
     if src == "class":
         return None
     s = d.get("sat")
@@ -1520,32 +1692,104 @@ def build_frame_result(idx, dets, tracks, bigger, cfg, end_classes=None, tubes=N
     return out
 
 
-def collect_traces(tubes, hist, cfg):
+def _still_trace(e, hist2d, key, cfg, moving=False):
+    """Steady trace while nothing moves.
+    History = the last trace_still_frames traces of this (tube, side). The output is the
+    trace from the BIGGEST group of similar traces (start AND end within trace_still_px
+    of each other), so a trace that flips between two shapes (mask of the tube piece
+    changes a little) shows the shape seen most often, not a new one every frame. The
+    shape shown last frame stays until another shape is seen 1.5x as often (no flip-flop).
+    The history is dropped (the new trace is used at once) only on a REAL movement:
+    the tubes (or this tube) move (moving=True, see tube_hold_still_px), or this trace's
+    start stays away from the history for 6 frames in a row (fallback).
+    Returns True when the history was dropped."""
+    still_px = float(getattr(cfg, "trace_still_px", 0) or 0)
+    n = max(int(getattr(cfg, "trace_still_frames", 15) or 1), 1)
+    if still_px <= 0 or key[0] is None:
+        return False
+    st = hist2d.get(key)
+    if st is None:
+        st = hist2d[key] = {"dq": deque(maxlen=n), "away": 0, "last": None}
+    dq = st["dq"]
+    start = np.array(e["start_px"], np.float32)
+    far = bool(dq) and float(np.linalg.norm(
+        np.median([h["start_px"] for h in dq], axis=0) - start)) > still_px
+    st["away"] = st["away"] + 1 if far else 0
+    reset = bool(dq) and (moving or st["away"] >= 6)
+    if reset:
+        dq.clear()
+        st["away"], st["last"] = 0, None
+    dq.append({k: e[k] for k in ("start_px", "end_px", "reached_px", "status", "path",
+                                 "start_xyz_m", "end_xyz_now_m", "path_xyz")})
+    if len(dq) < 2:
+        st["last"] = dq[-1]
+        return reset
+
+    def near(a, b):
+        return (np.linalg.norm(np.subtract(a["start_px"], b["start_px"])) <= still_px and
+                np.linalg.norm(np.subtract(a["end_px"], b["end_px"])) <= still_px)
+
+    votes = [sum(near(h, g) for g in dq) for h in dq]
+    top = max(votes)
+    last = st["last"]
+    last_votes = sum(near(last, g) for g in dq) if last is not None else 0
+    if last is not None and last_votes > 0 and top < 1.5 * last_votes:
+        # the shape shown now is still (about) as common as any other: keep it, no flip
+        best = min((h for h in dq if near(last, h)),
+                   key=lambda h: float(np.linalg.norm(np.subtract(h["end_px"], last["end_px"]))))
+    else:                                      # another shape clearly wins (1.5x): switch
+        best = [h for h, v in zip(dq, votes) if v == top][-1]
+    st["last"] = best
+    e.update(best)
+    return reset
+
+
+def collect_traces(tubes, hist, cfg, hist2d=None, moving=False):
     """Flat list of this frame's wrapper traces from the tube records (after tube
     tracking, so each trace carries the tube's stable id). The trace is taken OUT of
-    each tube record (one copy in the JSON). end_xyz_m = median of the end point's
-    X/Y/Z over the last depth_smooth frames of the same tube + side."""
+    each tube record (one copy in the JSON).
+      * held tube (the model missed it for <= tube_hold frames): its LAST trace is kept,
+        marked "held": true (it used to disappear for that frame).
+      * still scene (trace_still_px): end point = medoid of the recent traces, see _still_trace.
+      * end_xyz_m = median of the end point's X/Y/Z over the last depth_smooth frames of
+        the same tube + side; restarted when the tube really moves."""
     out = []
     tracked = getattr(cfg, "track_tubes", True)
+    hist2d = {} if hist2d is None else hist2d
     seen = set()
-    for i, tb in enumerate(tubes, 1):
-        trs = tb.pop("wrapper_trace", None) or []
-        if tb.get("held"):
-            continue                       # the model lost this tube this frame: old trace, skip
+    min_px = float(getattr(cfg, "trace_min_px", 0) or 0)
+    dedupe = float(getattr(cfg, "trace_dedupe_px", 0) or 0)
+    starts = []                                    # starts of the traces kept so far
+    order = sorted(range(len(tubes)), key=lambda j: (tubes[j].get("id") is None, tubes[j].get("id") or 0))
+    trs_of = {j: tubes[j].pop("wrapper_trace", None) or [] for j in range(len(tubes))}
+    for j in order:                                # older tube ids first: they win a duplicate
+        tb, i = tubes[j], j + 1
+        trs = trs_of[j]
+        held = bool(tb.get("held"))
         for tr in trs:
+            if min_px and float(tr.get("reached_px") or 0) < min_px:
+                continue                           # tube end only peeking out: noise
+            if dedupe and any(np.linalg.norm(np.subtract(tr["start_px"], s0)) <= dedupe
+                              for s0 in starts):
+                continue                           # same exit already traced by another tube id
+            starts.append(tr["start_px"])
             e = dict(tr)
             tid = tb.get("id") if tracked else None
             e.update({"tube_id": tid, "tube_index": i, "tube_class": tb.get("class"),
-                      "tube_color": tb.get("tube_color")})
+                      "tube_color": tb.get("tube_color"), "held": held})
             key = (tid, e.get("side"))
+            if tid is not None and key in seen:
+                key = (tid, e.get("side"), i, len(out))   # 2 exits on one side: keep apart
+            seen.add(key)
+            if (not held and _still_trace(e, hist2d, key, cfg, moving or bool(tb.get("moving")))
+                    and key in hist):
+                hist[key].clear()                        # real movement: old XYZ no longer valid
             now = e.get("end_xyz_now_m")
-            if tid is not None and key not in seen and now is not None:
-                seen.add(key)
+            if tid is not None and now is not None and not held:
                 dq = hist.setdefault(key, deque(maxlen=max(int(cfg.depth_smooth or 1), 1)))
                 dq.append(now)
-                e["end_xyz_m"] = depth3d.r3(np.median(np.array(dq), axis=0))
-            else:
-                e["end_xyz_m"] = now
+            dq = hist.get(key)
+            e["end_xyz_m"] = depth3d.r3(np.median(np.array(dq), axis=0)) if dq else now
             out.append(e)
     return out
 
@@ -1565,7 +1809,7 @@ def output_tubes(tubes, roi, tracker, idx, cfg, tube_classes):
         out = tracker.update(tubes, idx, cfg)
         mf = max(int(getattr(cfg, "tube_min_frames", 3) or 1), 1)
         return out, tracker.totals(mf, tube_classes)
-    return plain_tubes(tubes), None
+    return plain_tubes([t for t in tubes if not t.get("_weak")]), None
 
 
 def summarize(tracks, cfg, end_classes=None, roi_only=True, tubes=None, tube_classes=()):
@@ -2160,10 +2404,26 @@ def is_model_loaded(model_path, manager=None):
     return (manager or MODELS).is_loaded(model_path)
 
 
-def configure_for_model(cfg, entry):
+def load_tube_model(cfg, manager=None):
+    """The tube / colour model (tube_model_path), loaded ONCE (then cached), or None."""
+    p = getattr(cfg, "tube_model_path", None)
+    if not p:
+        return None
+    if Path(p).expanduser().resolve() == Path(cfg.model_path).expanduser().resolve():
+        return None                                # same file as model_path: one model
+    return (manager or MODELS).get(p, device=cfg.device, imgsz=int(cfg.imgsz or cfg.tile or 640))
+
+
+def configure_for_model(cfg, entry, tube=None):
     """The decisions run() makes right after loading a model, for a given cfg.
-    Returns False when the model has no masks (so mask outlines must stay off)."""
+    Returns False when the model has no masks (so mask outlines must stay off).
+    tube: the tube / colour model (tube_model_path) or None."""
     masks_ok = True
+    if tube is not None:
+        if tube.task != "segment":
+            raise AnalyzerError(f"tube_model_path must be a segmentation model: {tube.path}")
+        print(f"[models] heads/tails: {entry.path}  {list(entry.names.values())}\n"
+              f"         tubes, wrapper + head/tail colour: {tube.path}  {list(tube.names.values())}")
     if entry.task != "segment":
         if cfg.width_method != "off":
             print("[width] model is not a segmentation model -> no masks, width turned OFF")
@@ -2172,11 +2432,17 @@ def configure_for_model(cfg, entry):
             print("[color] model is not a segmentation model -> no masks, tube colour turned OFF")
             cfg.tube_color = False
         masks_ok = False
+    tube_src = tube if tube is not None else entry       # where the tubes come from
     if cfg.width_method in ("auto", "tubing"):
-        if entry.tubing_id is None and cfg.width_method == "tubing":
-            raise AnalyzerError(f"width_method=tubing but the model has no tubing class: {entry.names}")
-        cfg.width_method = "tubing" if entry.tubing_id is not None else "mask"
-    check_class_conf(cfg, entry.names, entry.role_ids, entry.tubing_ids)
+        if tube_src.tubing_id is None and cfg.width_method == "tubing":
+            raise AnalyzerError(f"width_method=tubing but the model has no tubing class: {tube_src.names}")
+        cfg.width_method = "tubing" if tube_src.tubing_id is not None else "mask"
+    if tube is None:
+        check_class_conf(cfg, entry.names, entry.role_ids, entry.tubing_ids)
+    else:
+        B = 100000                                  # tube-model ids shifted: no clash with model_path ids
+        check_class_conf(cfg, {**entry.names, **{B + i: n for i, n in tube.names.items()}},
+                         entry.role_ids, [B + i for i in tube.tubing_ids])
     return masks_ok
 
 
@@ -2253,6 +2519,7 @@ class StreamState:
         self.tubes = TubeTracker()   # tube tracks (track_tubes)
         self.tube_classes = []
         self.trace_hist = {}         # {(tube id, side): recent end X/Y/Z} for end_xyz_m
+        self.trace_hist2d = {}       # {(tube id, side): recent traces} for the still-scene medoid
 
     def summary(self, cfg):
         """Whole-stream result so far (see summarize)."""
@@ -2275,10 +2542,11 @@ class StreamState:
 
 # ------------------------------------------------------------ one frame, all steps
 def analyze_frame(entry, frame, state, roi, cfg, frame_index=None, annotate=False, masks=True,
-                  depth=None, show_cards=None):
+                  depth=None, show_cards=None, tube=None):
     """The full pipeline for ONE frame: detect -> track -> ROI -> sizes -> result
     (-> drawing). Returns (result dict, annotated frame or None).
-    depth: uint16 depth frame aligned to `frame` -> X/Y/Z per end (None = no 3D)."""
+    depth: uint16 depth frame aligned to `frame` -> X/Y/Z per end (None = no 3D).
+    tube: the tube / colour model (load_tube_model) or None = one model."""
     frame = as_bgr(frame)
     cfg.draw_masks = bool(masks and annotate)                 # outlines only when drawing
     state.frame_index = int(frame_index) if frame_index is not None else state.frame_index + 1
@@ -2289,20 +2557,25 @@ def analyze_frame(entry, frame, state, roi, cfg, frame_index=None, annotate=Fals
     tub = entry.tubing_ids or entry.tubing_id
     tubes, info = [], {}
     dets = detect(entry.model, frame, entry.role_ids, cfg, tub, lock=entry.infer_lock,
-                  depth=depth, names=entry.names, tubes_out=tubes, info=info)
+                  depth=depth, names=entry.names, tubes_out=tubes, info=info, tube=tube)
+    tsrc = tube if tube is not None else entry                 # model the tubes / colours come from
     t_after = time.perf_counter()
     state.next_id = update_tracks(state.tracks, dets, idx, state.next_id, cfg)   # ALL detections
     shown = [d for d in dets if in_roi(d, roi)]                                    # ROI = output only
+    if depth is not None and getattr(cfg, "hide_no_depth", True):
+        shown = [d for d in shown if d["track"].xyz is not None]   # depth passed: no Z -> not shown
     shown = cap_per_role(shown, cfg)
     for d in shown:
         d["track"].in_roi_ever = True
     bigger = assign_sizes(shown, cfg)
-    state.end_classes = entry.end_classes
-    tube_classes = [entry.names[i] for i in entry.tubing_ids]
+    state.end_classes = tsrc.end_classes                      # head_white, head_blue, ... (stable keys)
+    tube_classes = [tsrc.names[i] for i in tsrc.tubing_ids]
     state.tube_classes = tube_classes
     tubes, tube_totals = output_tubes(tubes, roi, state.tubes, idx, cfg, tube_classes)
-    traces = collect_traces(tubes, state.trace_hist, cfg) if cfg.trace_px else None
-    result = build_frame_result(idx, shown, state.tracks, bigger, cfg, entry.end_classes,
+    moving = state.tubes.motion > float(getattr(cfg, "tube_hold_still_px", 0) or float("inf"))
+    traces = (collect_traces(tubes, state.trace_hist, cfg, state.trace_hist2d, moving)
+              if cfg.trace_px else None)
+    result = build_frame_result(idx, shown, state.tracks, bigger, cfg, tsrc.end_classes,
                                 tubes, tube_classes, tube_totals)
     if cfg.trace_px:
         result["trace_px"] = cfg.trace_px
@@ -2530,13 +2803,14 @@ def run(cfg):
     annotate = bool(cfg.output_video or cfg.show_preview)
     with as_error():
         entry = MODELS.get(cfg.model_path, device=cfg.device, imgsz=int(cfg.imgsz or cfg.tile or 640))
-        masks_ok = configure_for_model(cfg, entry) and user_masks
+        tube = load_tube_model(cfg)
+        masks_ok = configure_for_model(cfg, entry, tube) and user_masks
     print(f"[model] {cfg.model_path}  (task={entry.task})")
     print(f"[classes] {entry.names} -> heads/tails {entry.role_ids}")
     print(f"[width] {cfg.width_method}   [size] bigger tube from "
           f"{'all ends' if cfg.width_from == 'all' else 'tails'}, min ratio {cfg.min_ratio}")
     if cfg.trace_px:
-        wid = wrapper_ids_from_names(entry.names)
+        wid = wrapper_ids_from_names((tube or entry).names)
         print(f"[trace] {cfg.trace_px:g} px along each tube out of the wrapper "
               f"(wrapper class ids {wid or 'NONE - no wrapper class in this model!'})")
     roi = load_roi(cfg.roi_json)
@@ -2562,7 +2836,7 @@ def run(cfg):
     try:
         for idx, frame, depth in src:
             result, vis = analyze_frame(entry, frame, state, roi, cfg, idx, annotate=annotate,
-                                        masks=masks_ok, depth=depth)
+                                        masks=masks_ok, depth=depth, tube=tube)
             if out and not out.write(vis):
                 break
             n += 1
@@ -2606,6 +2880,7 @@ def main(argv=None):
     ap.add_argument("--config", help="config.yaml (paths inside it are relative to its folder)")
     ap.add_argument("--video", help="video file, or 0 for webcam")
     ap.add_argument("--model", help="trained YOLO11-seg weights (.pt)")
+    ap.add_argument("--tube-model", help="2nd model: tubes, wrapper + colour of each head/tail")
     ap.add_argument("--output", help="annotated video, e.g. out.mp4")
     ap.add_argument("--json", help="latest-frame JSON, overwritten every frame")
     ap.add_argument("--history", help="JSONL with one line per frame")
@@ -2663,7 +2938,7 @@ def main(argv=None):
 
     cfg = load_config(
         config,
-        model_path=a.model, video=a.video, output_video=a.output,
+        model_path=a.model, tube_model_path=a.tube_model, video=a.video, output_video=a.output,
         latest_json=a.json, history_jsonl=a.history, summary_json=a.summary, roi_json=a.roi,
         device=a.device, conf=a.conf, stride=a.stride, scale=a.scale,
         gray=False if a.color else None,

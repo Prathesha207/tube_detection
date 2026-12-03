@@ -128,10 +128,10 @@ def update_camera_partial(db: Session, camera_id: int, data: CameraUpdate):
         db.commit()
         db.refresh(camera)
 
-        # Sync runtime controls to physical OAK camera if pipeline is currently active
+        # Sync runtime controls to physical OAK camera if pipeline is active and not recording
         try:
             from app.services.oak_camera_service import oak_camera_service
-            if oak_camera_service.is_running:
+            if oak_camera_service.is_running and oak_camera_service._active_recording is None:
                 oak_camera_service.update_controls(
                     exposure=camera.exposure,
                     gain=camera.gain,

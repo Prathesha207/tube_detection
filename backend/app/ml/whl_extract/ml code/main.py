@@ -138,6 +138,7 @@ class HeadTailAnalyzer:
         self._lock = threading.RLock()
         self._masks_ok = bool(self.cfg.draw_masks)     # user's choice; off for non-seg models
         self._configured_serial = None
+        self._tube = None                              # tube / colour model (tube_model_path)
         if preload:
             self.load_model()
 
@@ -149,17 +150,22 @@ class HeadTailAnalyzer:
         return self
 
     def unload_model(self):
-        """Free the model and its GPU memory. Affects every analyzer sharing this model
-        file. Tracks are kept (reset() forgets them)."""
+        """Free the model(s) and their GPU memory (model_path and tube_model_path). Affects
+        every analyzer sharing these model files. Tracks are kept (reset() forgets them)."""
         with self._lock:
-            return self.manager.unload(self.cfg.model_path)
+            n = self.manager.unload(self.cfg.model_path)
+            if getattr(self.cfg, "tube_model_path", None) and self.manager.is_loaded(self.cfg.tube_model_path):
+                n += self.manager.unload(self.cfg.tube_model_path)
+            self._tube = None
+            return n
 
     load = load_model                  # old names kept so existing code keeps working
     unload = unload_model
 
     @property
     def is_loaded(self):
-        return self.manager.is_loaded(self.cfg.model_path)
+        tp = getattr(self.cfg, "tube_model_path", None)
+        return self.manager.is_loaded(self.cfg.model_path) and (not tp or self.manager.is_loaded(tp))
 
     @property
     def model_load_count(self):
@@ -172,10 +178,12 @@ class HeadTailAnalyzer:
                                 "(this analyzer was created with auto_load=False)")
         entry = self.manager.get(self.cfg.model_path, device=self.cfg.device,
                                  imgsz=int(self.cfg.imgsz or self.cfg.tile or 640))
-        if entry.serial != self._configured_serial:     # new load -> adapt the settings once
-            if not rvf.configure_for_model(self.cfg, entry):
+        self._tube = rvf.load_tube_model(self.cfg, self.manager)   # None = one model; cached after load
+        serial = (entry.serial, self._tube.serial if self._tube is not None else None)
+        if serial != self._configured_serial:          # new load -> adapt the settings once
+            if not rvf.configure_for_model(self.cfg, entry, self._tube):
                 self._masks_ok = False
-            self._configured_serial = entry.serial
+            self._configured_serial = serial
         return entry
 
     # ---------------------------------------------------------------- state
@@ -239,6 +247,7 @@ class HeadTailAnalyzer:
         with self._lock:
             if px != self.cfg.trace_px:
                 self.state.trace_hist.clear()    # new distance -> old end points no longer apply
+                self.state.trace_hist2d.clear()
             self.cfg.trace_px = px
 
     def set_trace_px(self, px):
@@ -270,6 +279,7 @@ class HeadTailAnalyzer:
         saved = self.cfg.trace_px
         if px != saved:
             self.state.trace_hist.clear()
+            self.state.trace_hist2d.clear()
         self.cfg.trace_px = px
         try:
             return fn()
@@ -286,7 +296,7 @@ class HeadTailAnalyzer:
         (None = analyzer.trace_px) -> result["traces"], result["wrapper"]."""
         return self._with_trace(trace_px, lambda: rvf.analyze_frame(
             entry, frame, self.state, self.roi, self.cfg, frame_index, annotate=False,
-            depth=depth)[0])
+            depth=depth, tube=self._tube)[0])
 
     @requires_model
     def process_frame_annotated(self, entry, frame, frame_index=None, depth=None, show_cards=None,
@@ -295,7 +305,7 @@ class HeadTailAnalyzer:
         show_cards: None = current setting (analyzer.show_cards); True/False = this frame only."""
         return self._with_trace(trace_px, lambda: rvf.analyze_frame(
             entry, frame, self.state, self.roi, self.cfg, frame_index, annotate=True,
-            masks=self._masks_ok, depth=depth, show_cards=show_cards))
+            masks=self._masks_ok, depth=depth, show_cards=show_cards, tube=self._tube))
 
     # ----------------------------------------------------------------- video
     def process_video(self, video=None, output=None, stride=None, preview=False,
@@ -366,6 +376,7 @@ def main(argv=None):
                     help="one or more video files and/or folders of videos (or 0 for webcam). "
                          "The model is loaded ONCE and reused for all of them")
     ap.add_argument("--model", help="trained YOLO11-seg weights (.pt)")
+    ap.add_argument("--tube-model", help="2nd model: tubes, wrapper + colour of each head/tail")
     ap.add_argument("--output", help="annotated video, e.g. out.mp4")
     ap.add_argument("--json", help="latest-frame JSON, overwritten every frame")
     ap.add_argument("--history", help="JSONL with one line per frame")
@@ -392,7 +403,7 @@ def main(argv=None):
 
     try:
         analyzer = HeadTailAnalyzer(
-            a.config, use_roi=not a.no_roi, model_path=a.model,
+            a.config, use_roi=not a.no_roi, model_path=a.model, tube_model_path=a.tube_model,
             output_video=a.output, latest_json=a.json, history_jsonl=a.history, roi_json=a.roi,
             device=a.device, conf=a.conf, stride=a.stride, mm_per_px=a.mm_per_px,
             depth_video=a.depth, print_frames=False if a.quiet else None,

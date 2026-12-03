@@ -1,28 +1,24 @@
 #!/usr/bin/env bash
 # Build Linux desktop artifacts from a native Ubuntu/Debian machine.
-# Run this script from vision-ai-backend or repo root:
+# Run this script from backend/ or repo root:
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -f "$SCRIPT_DIR/run.py" ]]; then
   BACKEND_DIR="$SCRIPT_DIR"
-elif [[ -f "$PWD/vision-ai-backend/run.py" ]]; then
-  BACKEND_DIR="$(cd "$PWD/vision-ai-backend" && pwd -P)"
+elif [[ -f "$PWD/backend/run.py" ]]; then
+  BACKEND_DIR="$(cd "$PWD/backend" && pwd -P)"
 elif [[ -f "$PWD/run.py" ]]; then
   BACKEND_DIR="$PWD"
 else
-  echo "Error: Cannot locate vision-ai-backend directory containing run.py."
+  echo "Error: Cannot locate backend directory containing run.py."
   exit 1
 fi
 
 if [[ -d "$BACKEND_DIR/../frontend" ]]; then
   FRONTEND_DIR="$(cd "$BACKEND_DIR/../frontend" && pwd -P)"
-elif [[ -d "$BACKEND_DIR/../vision-ai-frontend" ]]; then
-  FRONTEND_DIR="$(cd "$BACKEND_DIR/../vision-ai-frontend" && pwd -P)"
 elif [[ -d "$PWD/frontend" ]]; then
   FRONTEND_DIR="$(cd "$PWD/frontend" && pwd -P)"
-elif [[ -d "$PWD/vision-ai-frontend" ]]; then
-  FRONTEND_DIR="$(cd "$PWD/vision-ai-frontend" && pwd -P)"
 else
   echo "Error: Cannot locate frontend directory."
   exit 1
@@ -38,7 +34,7 @@ case "$MACHINE_ARCH" in
 esac
 
 if [[ ! -f "$FRONTEND_DIR/package.json" ]]; then
-  echo "vision-ai-frontend must be beside vision-ai-backend."
+  echo "frontend must be beside backend."
   exit 1
 fi
 
@@ -159,7 +155,7 @@ if [[ ("$USE_CUDA" == "1" || "$USE_CUDA" == "auto") && "$HAS_NVIDIA_GPU" == "1" 
     echo "  Installing dependencies without overwriting CUDA PyTorch..."
     echo "=========================================================================="
     grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-    python -m pip install --no-deps "ultralytics>=8.3.0"
+    python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
     clean_venv_torch
   else
     # Check if host Python has CUDA PyTorch
@@ -167,22 +163,22 @@ if [[ ("$USE_CUDA" == "1" || "$USE_CUDA" == "auto") && "$HAS_NVIDIA_GPU" == "1" 
       echo "✓ Host Python ($PYTHON_EXEC) has CUDA PyTorch. Purging venv torch..."
       clean_venv_torch
       grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-      python -m pip install --no-deps "ultralytics>=8.3.0"
+      python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
       clean_venv_torch
     elif [[ "$MACHINE_ARCH" == "x86_64" ]]; then
-      echo "NVIDIA GPU detected on x86_64; installing official CUDA PyTorch (cu126/cu124)..."
-      PYTORCH_CUDA_INDEX="${PYTORCH_CUDA_INDEX:-https://download.pytorch.org/whl/cu126}"
+      echo "NVIDIA GPU detected on x86_64; installing official CUDA PyTorch (cu128/cu124)..."
+      PYTORCH_CUDA_INDEX="${PYTORCH_CUDA_INDEX:-https://download.pytorch.org/whl/cu128}"
       python -m pip install --force-reinstall --index-url "$PYTORCH_CUDA_INDEX" torch torchvision || {
-        echo "cu126 wheel fallback; trying cu124..."
+        echo "cu128 wheel fallback; trying cu124..."
         python -m pip install --force-reinstall --index-url "https://download.pytorch.org/whl/cu124" torch torchvision
       }
       grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-      python -m pip install --no-deps "ultralytics>=8.3.0"
+      python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
     elif [[ "$MACHINE_ARCH" == "aarch64" || "$MACHINE_ARCH" == "arm64" ]]; then
       if python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
         echo "✓ Found CUDA PyTorch in system Python ($(python3 -c 'import torch; print(torch.__version__)'))"
         grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-        python -m pip install --no-deps "ultralytics>=8.3.0"
+        python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
       else
         echo "=========================================================================="
         echo "⚠️  ARM64/Blackwell platform detected, but CUDA PyTorch was not found!"
@@ -197,16 +193,16 @@ if [[ ("$USE_CUDA" == "1" || "$USE_CUDA" == "auto") && "$HAS_NVIDIA_GPU" == "1" 
         if python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
           echo "✓ Successfully configured CUDA PyTorch!"
           grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-          python -m pip install --no-deps "ultralytics>=8.3.0"
+          python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
         else
           echo "⚠️ Note: Could not auto-install NVIDIA wheel. Installing standard requirements without overwriting."
           grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-          python -m pip install --no-deps "ultralytics>=8.3.0"
+          python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
         fi
       fi
     else
       grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-      python -m pip install --no-deps "ultralytics>=8.3.0"
+      python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
     fi
   fi
 
@@ -281,11 +277,13 @@ else
     --collect-all ultralytics \
     --hidden-import torch \
     --hidden-import torch._C \
+    --hidden-import head_tail_analyzer.main \
     --hidden-import head_tail_analyzer.run_video_frames \
     --collect-all sympy \
     --collect-all depthai \
     --collect-all av \
     --collect-all scipy \
+    --collect-all skimage \
     --collect-all imageio_ffmpeg \
     --collect-all head_tail_analyzer
 fi

@@ -22,10 +22,9 @@ $BackendDir = if ($MyInvocation.MyCommand.Path) {
     Get-Location
 }
 $ProjectRoot = Split-Path -Parent $BackendDir
-$FrontendDir = if (Test-Path (Join-Path $ProjectRoot 'frontend')) {
-    Join-Path $ProjectRoot 'frontend'
-} else {
-    Join-Path $ProjectRoot 'vision-ai-frontend'
+$FrontendDir = Join-Path $ProjectRoot 'frontend'
+if (-not (Test-Path (Join-Path $FrontendDir 'package.json'))) {
+    throw "Frontend directory with package.json not found at $FrontendDir."
 }
 
 Write-Host "[SETUP] Backend Directory : $BackendDir"
@@ -188,36 +187,11 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "Reusing existing virtual environment at $VenvDir."
 }
 
-# Fast check: are backend packages already installed?
-$BackendCheck = try {
-    & $VenvPython -c "
-import importlib.util as u
-pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'yaml', 'torchvision', 'sympy']
-if all(u.find_spec(p) is not None for p in pkgs):
-    print('INSTALLED')
-else:
-    print('MISSING')
-" 2>$null
-} catch { 'MISSING' }
-if ($BackendCheck -eq 'INSTALLED') {
-    Write-Host "[OK] Backend dependencies (including torchvision) are already installed. (Skipping requirements reinstall)." -ForegroundColor Green
-} else {
-    Write-Host "Installing backend requirements..."
-    $ReqFile = Join-Path $BackendDir 'requirements.txt'
-    if (Test-Path $ReqFile) {
-        $CudaIndex = if ($env:PYTORCH_CUDA_INDEX) { $env:PYTORCH_CUDA_INDEX } else { 'https://download.pytorch.org/whl/cu124' }
-        & $VenvPython -m pip install --prefer-binary --extra-index-url $CudaIndex -r $ReqFile
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to install Python requirements from $ReqFile."
-        }
-    }
-}
-
 # ------------------------------------------------------------------------------
-# 4. Check PyTorch Acceleration (GPU / Older Driver / CPU) & Torchvision
+# 3. Detect GPU / CUDA & Install PyTorch FIRST (before requirements.txt)
 # ------------------------------------------------------------------------------
 Write-Host ""
-Write-Host "[4/7] Verifying PyTorch, torchvision, and hardware acceleration..." -ForegroundColor Yellow
+Write-Host "[3/7] Detecting GPU hardware and configuring PyTorch + torchvision FIRST..." -ForegroundColor Yellow
 
 # 1. Comprehensive NVIDIA hardware and driver detection
 $HasNvidia = $false
@@ -295,9 +269,9 @@ try:
         _ = t + 1.0
         torch.cuda.synchronize(0)
         del t
-        print('CUDA_OPERATIONAL:' + torch.cuda.get_device_name(0))
+        print('CUDA_OPERATIONAL|' + torch.__version__ + '|' + torch.cuda.get_device_name(0))
     else:
-        print('CPU_OPERATIONAL')
+        print('CPU_OPERATIONAL|' + torch.__version__)
 except Exception as e:
     print('CUDA_ERROR:' + str(e))
 " 2>$null
@@ -322,22 +296,17 @@ $GpuName = if ($DetectedGpuName) {
     'NVIDIA GPU'
 }
 
-if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
-    Write-Host "[OK] PyTorch and torchvision are already installed and verified operational on $GpuName (GPU Accelerated)." -ForegroundColor Green
-} elseif ($HasNvidia) {
-    Write-Host "[INFO] NVIDIA GPU detected ($GpuName). Installing CUDA-accelerated PyTorch and torchvision..." -ForegroundColor Cyan
+$CudaIndex = 'https://download.pytorch.org/whl/cpu'
+if ($HasNvidia) {
     if (-not $DriverVersion -or $ComputeCap -le 0) {
         throw "Could not determine the NVIDIA driver version and compute capability from nvidia-smi. Update/install the NVIDIA driver and ensure nvidia-smi is available, then run setup.bat again."
     }
-    if ($ComputeCap -ge 12.0) {
-        if ($DriverVersion -lt [version]'580.65') {
-            throw "NVIDIA driver $DriverVersion is too old for the CUDA 13.0 wheel required by this GPU. Update the NVIDIA driver, then run setup.bat again."
-        }
-        # Blackwell GPUs (sm_120), including RTX 50-series, need a wheel
-        # containing compatible kernels. The old cu126 selection could see
-        # the device but fail at the first model operation.
-        $TargetCuda = 'cu130'
-        $CudaIndex = 'https://download.pytorch.org/whl/cu130'
+    # PyTorch cu128 (PyTorch 2.7+, CUDA 12.8) supports Ampere/Ada (RTX 30/40) and Blackwell (RTX 50) on driver >= 572.61.
+    if ($DriverVersion -ge [version]'572.61') {
+        $TargetCuda = 'cu128'
+        $CudaIndex = 'https://download.pytorch.org/whl/cu128'
+    } elseif ($ComputeCap -ge 12.0) {
+        throw "NVIDIA driver $DriverVersion is too old for the CUDA 12.8+ wheel required by this GPU (requires >= 572.61). Update the NVIDIA driver, then run setup.bat again."
     } elseif ($ComputeCap -ge 8.9) {
         if ($DriverVersion -ge [version]'551.61') {
             $TargetCuda = 'cu124'
@@ -345,7 +314,7 @@ if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
         } elseif ($DriverVersion -ge [version]'452.39') {
             $TargetCuda = 'cu118'
             $CudaIndex = 'https://download.pytorch.org/whl/cu118'
-            Write-Host "[GPU INFO] Driver $DriverVersion cannot run CUDA 12.4. Selecting CUDA 11.8 for NVIDIA 11.x minor-version compatibility." -ForegroundColor Yellow
+            Write-Host "[GPU INFO] Driver $DriverVersion cannot run CUDA 12.4+. Selecting CUDA 11.8 for compatibility." -ForegroundColor Yellow
         } else {
             throw "NVIDIA driver $DriverVersion is too old for supported CUDA inference. Update the NVIDIA driver, then run setup.bat again."
         }
@@ -356,25 +325,67 @@ if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
         } elseif ($DriverVersion -ge [version]'452.39') {
             $TargetCuda = 'cu118'
             $CudaIndex = 'https://download.pytorch.org/whl/cu118'
-            Write-Host "[GPU INFO] Driver $DriverVersion cannot run CUDA 12.1. Selecting CUDA 11.8 for NVIDIA 11.x minor-version compatibility." -ForegroundColor Yellow
+            Write-Host "[GPU INFO] Driver $DriverVersion cannot run CUDA 12.1+. Selecting CUDA 11.8 for compatibility." -ForegroundColor Yellow
         } else {
             throw "NVIDIA driver $DriverVersion is too old for supported CUDA inference. Update the NVIDIA driver, then run setup.bat again."
         }
     }
-    if ($env:PYTORCH_CUDA_INDEX) { $CudaIndex = $env:PYTORCH_CUDA_INDEX }
-    Write-Host "[GPU INFO] Targeting CUDA $TargetCuda for maximum compatibility/performance." -ForegroundColor Cyan
-    Write-Host "Fetching CUDA wheels from $CudaIndex..."
-    & $VenvPython -m pip install --upgrade --force-reinstall --index-url $CudaIndex torch torchvision
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to install CUDA $TargetCuda PyTorch and torchvision from $CudaIndex."
+    if ($env:PYTORCH_CUDA_INDEX) {
+        $CudaIndex = $env:PYTORCH_CUDA_INDEX
+        if ($CudaIndex -match '/(cu\d+)$') { $TargetCuda = $Matches[1] }
     }
-} elseif ($TorchCheck -eq 'CPU_OPERATIONAL' -and $TorchVisionCheck -eq 'TV_OK') {
+
+    $HasTargetCudaTorch = ($TorchCheck -like 'CUDA_OPERATIONAL|*') -and ($TorchCheck -match [regex]::Escape($TargetCuda)) -and ($TorchVisionCheck -eq 'TV_OK')
+    if ($HasTargetCudaTorch) {
+        Write-Host "[OK] PyTorch ($TargetCuda) and torchvision are already installed and operational on $GpuName." -ForegroundColor Green
+    } else {
+        Write-Host "[INFO] NVIDIA GPU detected ($GpuName). Installing CUDA $TargetCuda PyTorch and torchvision FIRST from $CudaIndex..." -ForegroundColor Cyan
+        & $VenvPython -m pip install --upgrade --force-reinstall --index-url $CudaIndex torch torchvision
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install CUDA $TargetCuda PyTorch and torchvision from $CudaIndex."
+        }
+    }
+} elseif (($TorchCheck -like 'CPU_OPERATIONAL|*') -and ($TorchVisionCheck -eq 'TV_OK')) {
     Write-Host "[OK] CPU PyTorch and torchvision are already installed and operational for CPU inference." -ForegroundColor Green
 } else {
-    Write-Host "[INFO] No NVIDIA GPU hardware detected on this PC. Installing CPU-only PyTorch and torchvision..." -ForegroundColor Cyan
+    Write-Host "[INFO] No NVIDIA GPU hardware detected on this PC. Installing CPU-only PyTorch and torchvision FIRST..." -ForegroundColor Cyan
     & $VenvPython -m pip install --upgrade torch torchvision
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to install CPU PyTorch and torchvision."
+    }
+}
+
+# ------------------------------------------------------------------------------
+# 4. Install Backend Requirements & Verify Hardware Acceleration
+# ------------------------------------------------------------------------------
+Write-Host ""
+Write-Host "[4/7] Installing backend requirements and verifying hardware acceleration..." -ForegroundColor Yellow
+
+$BackendCheck = try {
+    & $VenvPython -c "
+import importlib.util as u, importlib.metadata as md
+pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'yaml', 'torch', 'torchvision', 'skimage', 'sympy']
+ok = all(u.find_spec(p) is not None for p in pkgs)
+if ok:
+    uv = tuple(int(x) for x in md.version('ultralytics').split('.')[:3])
+    ok = (8, 3, 0) <= uv < (8, 4, 80)
+print('INSTALLED' if ok else 'MISSING')
+" 2>$null
+} catch { 'MISSING' }
+if ($BackendCheck -eq 'INSTALLED') {
+    Write-Host "[OK] Backend dependencies (including PyTorch & torchvision) are already installed. (Skipping requirements reinstall)." -ForegroundColor Green
+} else {
+    Write-Host "Installing backend requirements (after CUDA PyTorch)..."
+    $ReqFile = Join-Path $BackendDir 'requirements.txt'
+    if (Test-Path $ReqFile) {
+        if ($HasNvidia) {
+            & $VenvPython -m pip install --prefer-binary --extra-index-url $CudaIndex -r $ReqFile
+        } else {
+            & $VenvPython -m pip install --prefer-binary -r $ReqFile
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install Python requirements from $ReqFile."
+        }
     }
 }
 
@@ -393,7 +404,7 @@ if ($TorchVisionVerify -ne 'VERIFIED') {
     throw "PyTorch / torchvision verification failed: 'torchvision' package metadata is missing or corrupted."
 }
 
-# Confirm GPU hardware acceleration status
+# Confirm GPU hardware acceleration status (after requirements.txt to ensure CUDA torch was not overwritten)
 $CudaFinalCheck = try {
     & $VenvPython -c "
 import torch
@@ -493,7 +504,6 @@ Write-Host ""
 Write-Host "[7/7] Verifying inference engine, ML wheel, and model weights..." -ForegroundColor Yellow
 
 $BackendDirEscaped = $BackendDir.Replace('\', '/')
-$ModelPathEscaped = (Join-Path $BackendDir 'app\ml\model\best.pt').Replace('\', '/')
 $SmokeTestCode = @"
 import sys, os
 sys.path.insert(0, '$BackendDirEscaped')
@@ -506,11 +516,11 @@ try:
     from head_tail_analyzer import run_video_frames as rvf
     import head_tail_analyzer
     whl_ver = getattr(head_tail_analyzer, '__version__', 'installed')
-    from app.ml.tube_analyzer import TubeAnalyzer
-    if not os.path.isfile('$ModelPathEscaped'):
-        print('FAIL|Model weights best.pt not found at $ModelPathEscaped')
+    from app.ml.tube_analyzer import TubeAnalyzer, MODEL_PATH
+    if not os.path.isfile(MODEL_PATH):
+        print(f'FAIL|Configured model weights not found at {MODEL_PATH}')
         sys.exit(1)
-    print(f'PASS|torch={torch.__version__}|torchvision={tv}|wheel={whl_ver}|model=best.pt')
+    print(f'PASS|torch={torch.__version__}|torchvision={tv}|wheel={whl_ver}|model={os.path.basename(MODEL_PATH)}')
 except Exception as e:
     print(f'FAIL|{e}')
     sys.exit(1)

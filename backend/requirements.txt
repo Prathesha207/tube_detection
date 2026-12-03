@@ -23,7 +23,7 @@ imageio-ffmpeg>=0.5.1
 Pillow>=10.0.0
 
 # --- Core ML Dependencies (run_video_frames.py / measure_from_masks.py) ---
-ultralytics>=8.3.0
+ultralytics>=8.3.0,<8.4.80
 opencv-python>=4.9.0
 numpy>=1.26.0
 scikit-image>=0.21.0
@@ -32,9 +32,12 @@ PyYAML>=6.0.0
 sympy>=1.13.1
 
 # --- PyTorch Note ---
-# The generic lines below allow CPU installation by default.
-# For CUDA acceleration, setup scripts select compatible wheels from
-# https://download.pytorch.org/whl (Windows Blackwell GPUs use cu130).
+# 1. Install PyTorch FIRST with CUDA on GPU machines, otherwise pip installs the CPU-only build:
+#      pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#    (cu128 = CUDA 12.8 build, PyTorch 2.7+; CPU-only machine: pip install torch torchvision)
+# 2. Then:
+#      pip install -r requirements.txt
+# 3. ffmpeg must be installed and on PATH (reads 16-bit depth video) - it is NOT a pip package.
 torch>=2.2.0
 torchvision>=0.17.0
 

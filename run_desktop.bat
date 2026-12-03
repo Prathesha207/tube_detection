@@ -12,8 +12,6 @@ cd /d "%~dp0"
 set "BACKEND_DIR="
 if exist "%~dp0backend\.venv\Scripts\python.exe" (
     set "BACKEND_DIR=%~dp0backend"
-) else if exist "%~dp0vision-ai-backend\.venv\Scripts\python.exe" (
-    set "BACKEND_DIR=%~dp0vision-ai-backend"
 ) else (
     echo [ERROR] Backend virtual environment is missing.
     echo Run setup.bat once, then double-click run_desktop.bat again.
@@ -24,8 +22,6 @@ if exist "%~dp0backend\.venv\Scripts\python.exe" (
 set "FRONTEND_DIR="
 if exist "%~dp0frontend\package.json" (
     set "FRONTEND_DIR=%~dp0frontend"
-) else if exist "%~dp0vision-ai-frontend\package.json" (
-    set "FRONTEND_DIR=%~dp0vision-ai-frontend"
 ) else (
     echo [ERROR] Could not find frontend\package.json.
     pause

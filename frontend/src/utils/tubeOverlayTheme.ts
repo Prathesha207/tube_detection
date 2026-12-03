@@ -13,10 +13,14 @@ export interface TubeVisualPalette {
 }
 
 export const TRACE_STYLE = {
-  halo: 'rgba(15, 23, 42, 0.85)',
-  core: '#2dd4bf', // Luminous Mint-Cyan for instant trace_px readability
-  dotFill: '#2dd4bf',
+  halo: 'rgba(15, 23, 42, 0.78)',
+  core: '#f59e0b', // Refined warm gold/amber matching the app palette (non-neon, clear on white & blue masks)
+  dotFill: '#f43f5e',
   dotStroke: '#0f172a',
+  startDotFill: '#ffffff',
+  startDotStroke: '#0f172a',
+  endDotFill: '#f43f5e',
+  endDotStroke: '#0f172a',
 };
 
 export function getTubePalette(tubeColor?: string | null, role?: string | null): TubeVisualPalette {
@@ -29,10 +33,10 @@ export function getTubePalette(tubeColor?: string | null, role?: string | null):
         stroke: '#22d3ee',
         halo: 'rgba(15, 23, 42, 0.78)',
         boxBorder: '#22d3ee',
-        boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.72), 0 0 6px rgba(34, 211, 238, 0.45)',
-        maskBeforeFill: 'rgba(6, 182, 212, 0.12)',
-        maskAfterFill: 'rgba(6, 182, 212, 0.08)',
-        endHoverFill: 'rgba(34, 211, 238, 0.12)',
+        boxShadow: '0 1px 4px rgba(0, 0, 0, 0.24)',
+        maskBeforeFill: 'rgba(14, 165, 233, 0.34)',
+        maskAfterFill: 'rgba(14, 165, 233, 0.34)',
+        endHoverFill: 'rgba(34, 211, 238, 0.24)',
         swatchBg: 'rgba(6, 182, 212, 0.18)',
         swatchBorder: '#06b6d4',
       };
@@ -40,68 +44,65 @@ export function getTubePalette(tubeColor?: string | null, role?: string | null):
     return {
       stroke: '#38bdf8',
       halo: 'rgba(15, 23, 42, 0.8)',
-      boxBorder: '#0ea5e9',
-      boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.72), 0 0 7px rgba(14, 165, 233, 0.5)',
-      maskBeforeFill: 'rgba(14, 165, 233, 0.16)',
-      maskAfterFill: 'rgba(14, 165, 233, 0.10)',
-      endHoverFill: 'rgba(56, 189, 248, 0.14)',
+      boxBorder: '#38bdf8',
+      boxShadow: '0 1px 4px rgba(0, 0, 0, 0.24)',
+      maskBeforeFill: 'rgba(14, 165, 233, 0.34)',
+      maskAfterFill: 'rgba(14, 165, 233, 0.34)',
+      endHoverFill: 'rgba(56, 189, 248, 0.24)',
       swatchBg: 'rgba(14, 165, 233, 0.2)',
-      swatchBorder: '#0ea5e9',
+      swatchBorder: '#38bdf8',
     };
   }
 
-  // WHITE tube family: Crisp pearl/silver core with dark slate halo so it pops off white foam and beige wood
+  // WHITE tube family: Clean frosted pearl mask tint with delicate edge
   if (isTail) {
     return {
-      stroke: '#e2e8f0',
+      stroke: 'rgba(226, 232, 240, 0.92)',
       halo: 'rgba(15, 23, 42, 0.88)',
       boxBorder: '#e2e8f0',
-      boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.82), 0 0 5px rgba(226, 232, 240, 0.45)',
-      maskBeforeFill: 'rgba(203, 213, 225, 0.12)',
-      maskAfterFill: 'rgba(203, 213, 225, 0.08)',
-      endHoverFill: 'rgba(226, 232, 240, 0.12)',
+      boxShadow: '0 1px 4px rgba(0, 0, 0, 0.24)',
+      maskBeforeFill: 'rgba(248, 250, 252, 0.28)',
+      maskAfterFill: 'rgba(248, 250, 252, 0.28)',
+      endHoverFill: 'rgba(248, 250, 252, 0.22)',
       swatchBg: 'rgba(241, 245, 249, 0.9)',
       swatchBorder: '#334155',
     };
   }
 
   return {
-    stroke: '#ffffff',
+    stroke: 'rgba(255, 255, 255, 0.92)',
     halo: 'rgba(15, 23, 42, 0.9)',
     boxBorder: '#ffffff',
-    boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.85), 0 0 6px rgba(255, 255, 255, 0.55)',
-    maskBeforeFill: 'rgba(248, 250, 252, 0.15)',
-    maskAfterFill: 'rgba(248, 250, 252, 0.09)',
-    endHoverFill: 'rgba(255, 255, 255, 0.14)',
+    boxShadow: '0 1px 4px rgba(0, 0, 0, 0.24)',
+    maskBeforeFill: 'rgba(248, 250, 252, 0.28)',
+    maskAfterFill: 'rgba(248, 250, 252, 0.28)',
+    endHoverFill: 'rgba(255, 255, 255, 0.22)',
     swatchBg: '#ffffff',
     swatchBorder: '#0f172a',
   };
 }
 
-/** Smooth closed polygon into quadratic Bezier spline so contours follow curved tubing cleanly. */
-export function polygonToSmoothPath(points: number[][] | null | undefined): string {
+/** Exact closed polygon path directly from the ML vertices (no smoothing/ovalization). */
+export function polygonToRawPath(points: number[][] | null | undefined): string {
   if (!points || points.length < 3) return '';
-  if (points.length === 3) {
-    return `M ${points[0][0]} ${points[0][1]} L ${points[1][0]} ${points[1][1]} L ${points[2][0]} ${points[2][1]} Z`;
+  let d = `M ${points[0][0]} ${points[0][1]}`;
+  for (let i = 1; i < points.length; i += 1) {
+    d += ` L ${points[i][0]} ${points[i][1]}`;
   }
-
-  const n = points.length;
-  const startMidX = (points[n - 1][0] + points[0][0]) / 2;
-  const startMidY = (points[n - 1][1] + points[0][1]) / 2;
-  let d = `M ${startMidX.toFixed(1)} ${startMidY.toFixed(1)}`;
-
-  for (let i = 0; i < n; i += 1) {
-    const curr = points[i];
-    const next = points[(i + 1) % n];
-    const midX = (curr[0] + next[0]) / 2;
-    const midY = (curr[1] + next[1]) / 2;
-    d += ` Q ${curr[0].toFixed(1)} ${curr[1].toFixed(1)} ${midX.toFixed(1)} ${midY.toFixed(1)}`;
-  }
-
   return `${d} Z`;
 }
 
-/** Smooth open polyline path (used for trace_px centerlines). */
+/** Exact open polyline path directly from the ML trace vertices (no smoothing). */
+export function polylineToRawPath(points: [number, number][] | null | undefined): string {
+  if (!points || points.length < 2) return '';
+  let d = `M ${points[0][0]} ${points[0][1]}`;
+  for (let i = 1; i < points.length; i += 1) {
+    d += ` L ${points[i][0]} ${points[i][1]}`;
+  }
+  return d;
+}
+
+/** Smooth open polyline path (keeps the trace centerline smooth and continuous). */
 export function polylineToSmoothPath(points: [number, number][] | null | undefined): string {
   if (!points || points.length < 2) return '';
   if (points.length === 2) {
@@ -120,6 +121,8 @@ export function polylineToSmoothPath(points: [number, number][] | null | undefin
   d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
   return d;
 }
+
+export const polygonToSmoothPath = polygonToRawPath;
 
 export function getPolygonCentroid(points: number[][]): [number, number] | null {
   if (!points || points.length === 0) return null;
@@ -147,6 +150,7 @@ export interface MatchedTrace {
   startPt: [number, number];
   endPt: [number, number];
   color: string;
+  isAfterWrapper: boolean;
   matchedTubeId: string | null;
 }
 
@@ -253,12 +257,20 @@ export function buildTubeOverlayGeometry(
       if (matched && tr.tube_index != null) {
         traceToTube.set(tr.tube_index, matched);
       }
+      const startPt = tr.path[0];
+      const endPt = tr.path[tr.path.length - 1];
+      let isAfterWrapper = false;
+      if (wrapperCenter && tipsAxis) {
+        const dot = (endPt[0] - wrapperCenter[0]) * tipsAxis[0] + (endPt[1] - wrapperCenter[1]) * tipsAxis[1];
+        isAfterWrapper = dot < 0;
+      }
       matchedTraces.push({
         key: `trace-${tr.tube_id ?? tr.tube_index ?? trIdx}-${trIdx}`,
         pathD: polylineToSmoothPath(tr.path),
-        startPt: tr.path[0],
-        endPt: tr.path[tr.path.length - 1],
+        startPt,
+        endPt,
         color,
+        isAfterWrapper,
         matchedTubeId: matched?.id ?? null,
       });
     });
@@ -266,7 +278,6 @@ export function buildTubeOverlayGeometry(
 
   const segments: ClassifiedTubeSegment[] = [];
   tubeMasks.forEach((mask, maskIdx) => {
-    if ((mask as any).held) return;
     const color = String(mask.tube_color || '').toLowerCase();
     if (color !== 'blue' && color !== 'white') return;
     const polys =
@@ -278,7 +289,7 @@ export function buildTubeOverlayGeometry(
 
     polys.forEach((poly, polyIdx) => {
       if (!poly || poly.length < 3) return;
-      const pathD = polygonToSmoothPath(poly);
+      const pathD = polygonToRawPath(poly);
       if (!pathD) return;
 
       const centroid = getPolygonCentroid(poly);

@@ -1,5 +1,5 @@
 """
-Production build script for VISION-AI-BACKEND
+Production build script for Vision Monitor backend (backend/)
 Run from project root: python build.py
 """
 
@@ -88,6 +88,7 @@ ALWAYS_HIDDEN = [
     "scipy.ndimage",
     "skimage",
     "skimage.morphology",
+    "skimage.graph",
     "imageio",
     "imageio_ffmpeg",
     "sympy",
@@ -153,7 +154,7 @@ def write_spec(
     COLLECT_PACKAGES = [
         "app", "fastapi", "starlette", "uvicorn", "sqlalchemy", "cv2",
         "torch", "torchvision", "torch.fx.experimental.symbolic_shapes", "sympy", "ultralytics", "depthai", "av",
-        "scipy", "imageio_ffmpeg", "head_tail_analyzer",
+        "scipy", "skimage", "imageio_ffmpeg", "head_tail_analyzer",
     ]
 
     collect_blocks = "\n".join(
@@ -251,7 +252,7 @@ def clean_previous():
 
 
 def main():
-    print("\n=== Vision-AI Backend — Production Build ===\n")
+    print("\n=== Vision Monitor Backend — Production Build ===\n")
 
     if not os.path.exists(ENTRY_SCRIPT):
         print(f"[ERROR] Entry script not found: {ENTRY_SCRIPT}")

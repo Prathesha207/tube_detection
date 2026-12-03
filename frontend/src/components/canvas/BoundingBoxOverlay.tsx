@@ -4,7 +4,7 @@ import {
   TRACE_STYLE,
   buildTubeOverlayGeometry,
   getTubePalette,
-  polygonToSmoothPath,
+  polygonToRawPath,
 } from '../../utils/tubeOverlayTheme';
 
 interface BoundingBoxOverlayProps {
@@ -37,8 +37,8 @@ function createPlacement(
   stemLengthPx: number = 18
 ): BadgePlacement {
   const isBlue = String(tubeColor || '').toLowerCase() === 'blue';
-  const stemColor = isBlue ? 'rgba(56, 189, 248, 1)' : 'rgba(255, 255, 255, 0.95)';
-  const glow = isBlue ? '0 0 4px rgba(56, 189, 248, 0.7)' : '0 0 4px rgba(255, 255, 255, 0.7)';
+  const stemColor = isBlue ? 'rgba(56, 189, 248, 0.95)' : 'rgba(255, 255, 255, 0.92)';
+  const glow = '0 1px 3px rgba(0, 0, 0, 0.24)';
 
   // Strictly clamp stem length between 14px and 22px to prevent huge stems or hiding behind toolbar
   const safeStem = Math.min(22, Math.max(14, stemLengthPx));
@@ -281,36 +281,28 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
           preserveAspectRatio="none"
           aria-hidden="true"
         >
-          {/* TUBE MASKS (Before Wrapper = solid ribbon; After Wrapper = dashed ribbon) */}
+          {/* TUBE MASKS (Uniform smooth continuous contour & soft tint before and after wrapper) */}
           {segments.length > 0 && (
             <g key="layer-tube-segments">
               {segments.map((seg) => {
-                const palette = getTubePalette(seg.color, seg.role);
+                const palette = getTubePalette(seg.color);
                 const isFocused = focusedTubeId != null && seg.matchedTubeId === focusedTubeId;
                 const isDimmed = focusedTubeId != null && !isFocused;
                 return (
-                  <g key={seg.key} style={{ opacity: isDimmed ? 0.25 : 1, transition: 'opacity 120ms ease' }}>
-                    <path
-                      d={seg.pathD}
-                      fill="none"
-                      stroke={palette.halo}
-                      strokeWidth={isFocused ? 2.6 : 2.1}
-                      strokeDasharray={seg.isAfterWrapper ? '4 2.5' : undefined}
-                      strokeLinejoin="round"
-                      strokeLinecap="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <path
-                      d={seg.pathD}
-                      fill={seg.isAfterWrapper ? palette.maskAfterFill : palette.maskBeforeFill}
-                      stroke={palette.stroke}
-                      strokeWidth={isFocused ? 1.55 : 1.15}
-                      strokeDasharray={seg.isAfterWrapper ? '4 2.5' : undefined}
-                      strokeLinejoin="round"
-                      strokeLinecap="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  </g>
+                  <path
+                    key={seg.key}
+                    d={seg.pathD}
+                    fill={palette.maskBeforeFill}
+                    stroke={palette.stroke}
+                    strokeWidth={isFocused ? 1.4 : 1.0}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                    style={{
+                      opacity: isDimmed ? 0.25 : 1,
+                      transition: 'opacity 120ms ease',
+                    }}
+                  />
                 );
               })}
             </g>
@@ -321,9 +313,9 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
             <g key="layer-wrapper">
               <polygon
                 points={wrapper.polygon.map(([x, y]: [number, number]) => `${x},${y}`).join(' ')}
-                fill="rgba(168, 85, 247, 0.15)"
-                stroke="#c084fc"
-                strokeWidth={1.2}
+                fill="rgba(168, 85, 247, 0.12)"
+                stroke="rgba(192, 132, 252, 0.78)"
+                strokeWidth={0.65}
                 strokeDasharray="4 3"
                 strokeLinejoin="round"
                 vectorEffect="non-scaling-stroke"
@@ -346,7 +338,30 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
             </g>
           )}
 
-          {/* TRACE PATHS: Smooth luminous centerline traces (clearly visible across light & dark surfaces) */}
+          {/* HEAD END MASKS: Exact ML contours inside solid HEAD boxes (TAIL uses dashed bbox + tube mask only) */}
+          {tubes.map((end) => {
+            if ((end as any).held || String(end.role || '').toUpperCase() === 'TAIL' || !end.polygon || end.polygon.length < 3) return null;
+            const pathD = polygonToRawPath(end.polygon);
+            if (!pathD) return null;
+            const palette = getTubePalette(end.tube_color, end.role);
+            const isFocused = focusedTubeId != null && end.id === focusedTubeId;
+            const isDimmed = focusedTubeId != null && !isFocused;
+            return (
+              <path
+                key={`end-mask-${end.id}`}
+                d={pathD}
+                fill={isFocused ? palette.endHoverFill : 'transparent'}
+                stroke={palette.stroke}
+                strokeWidth={isFocused ? 1.35 : 0.95}
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+                style={{ opacity: isDimmed ? 0.25 : 1, transition: 'opacity 120ms ease' }}
+              />
+            );
+          })}
+
+          {/* TRACE PATHS: Smooth, continuous warm amber tracking path with consistent thickness */}
           {matchedTraces.length > 0 && (
             <g key="layer-traces">
               {matchedTraces.map((tr) => {
@@ -358,7 +373,7 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                       d={tr.pathD}
                       fill="none"
                       stroke={TRACE_STYLE.halo}
-                      strokeWidth={isFocused ? 3.2 : 2.6}
+                      strokeWidth={2.75}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       vectorEffect="non-scaling-stroke"
@@ -367,7 +382,7 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                       d={tr.pathD}
                       fill="none"
                       stroke={TRACE_STYLE.core}
-                      strokeWidth={isFocused ? 1.9 : 1.5}
+                      strokeWidth={1.75}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       vectorEffect="non-scaling-stroke"
@@ -375,19 +390,19 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                     <circle
                       cx={tr.startPt[0]}
                       cy={tr.startPt[1]}
-                      r={2.2}
-                      fill={TRACE_STYLE.dotFill}
-                      stroke={TRACE_STYLE.dotStroke}
-                      strokeWidth={0.9}
+                      r={3.4}
+                      fill={TRACE_STYLE.startDotFill}
+                      stroke={TRACE_STYLE.startDotStroke}
+                      strokeWidth={1.25}
                       vectorEffect="non-scaling-stroke"
                     />
                     <circle
                       cx={tr.endPt[0]}
                       cy={tr.endPt[1]}
-                      r={2.4}
-                      fill={TRACE_STYLE.dotFill}
-                      stroke={TRACE_STYLE.dotStroke}
-                      strokeWidth={0.9}
+                      r={3.8}
+                      fill={tr.isAfterWrapper ? TRACE_STYLE.endDotFill : TRACE_STYLE.startDotFill}
+                      stroke={TRACE_STYLE.endDotStroke}
+                      strokeWidth={1.25}
                       vectorEffect="non-scaling-stroke"
                     />
                   </g>
@@ -395,41 +410,9 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
               })}
             </g>
           )}
-
-          {/* HEAD & TAIL END MASKS: Clean transparent smoothed contours inside dashed (HEAD) / solid (TAIL) boxes */}
-          {tubes.map((end) => {
-            if ((end as any).held || !end.polygon || end.polygon.length < 3) return null;
-            const pathD = polygonToSmoothPath(end.polygon);
-            if (!pathD) return null;
-            const palette = getTubePalette(end.tube_color, end.role);
-            const isFocused = focusedTubeId != null && end.id === focusedTubeId;
-            const isDimmed = focusedTubeId != null && !isFocused;
-            return (
-              <g key={`end-mask-${end.id}`} style={{ opacity: isDimmed ? 0.25 : 1, transition: 'opacity 120ms ease' }}>
-                <path
-                  d={pathD}
-                  fill="none"
-                  stroke={palette.halo}
-                  strokeWidth={isFocused ? 2.4 : 1.9}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-                <path
-                  d={pathD}
-                  fill={isFocused ? palette.endHoverFill : 'transparent'}
-                  stroke={palette.stroke}
-                  strokeWidth={isFocused ? 1.4 : 1.05}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </g>
-            );
-          })}
         </svg>
       )}
-      {/* Clean Square Bounding Boxes: Dashed = HEAD, Solid Full Box = TAIL (no corner brackets) */}
+      {/* Clean Square Bounding Boxes: Solid = HEAD, Dashed = TAIL (no corner brackets) */}
       {validTubes.map((tube) => {
         const isSelected = tube.id === selectedTubeId;
         const isHovered = tube.id === hoveredTubeId;
@@ -476,23 +459,21 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
               zIndex: effectiveZIndex,
               borderColor: palette.boxBorder,
               boxShadow: isSelected || isHovered
-                ? `${palette.boxShadow}, 0 0 10px ${palette.boxBorder}`
+                ? '0 4px 14px rgba(0, 0, 0, 0.28)'
                 : palette.boxShadow,
               opacity: isDimmed ? 0.25 : isCoasting ? 0.65 : 1,
             }}
-            className={`absolute border-[1.5px] rounded-none transition-all duration-100 ${
-              boxesOnly ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:bg-white/5'
-            } bg-transparent ${isHead ? 'border-dashed' : 'border-solid'}`}
+            className={`absolute border-[1.5px] rounded-none bg-transparent transition-all duration-150 ${boxesOnly ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
+              } ${isHead ? 'border-solid' : 'border-dashed'}`}
           >
 
             {/* 3. PINS MODE: Minimalist, non-intrusive numbered circle pins */}
             {!boxesOnly && labelMode === 'pins' && (
               <div
-                className={`absolute -top-2.5 -left-2.5 min-w-[20px] h-5 px-1 rounded-full flex items-center justify-center font-mono font-black text-[9.5px] shadow-md border pointer-events-none transition-transform ${
-                  isBlue
-                    ? 'bg-sky-500 text-white border-sky-300'
-                    : 'bg-white text-slate-950 border-slate-300'
-                } ${isHovered || isSelected ? 'scale-125 z-50' : ''}`}
+                className={`absolute -top-2.5 -left-2.5 min-w-[20px] h-5 px-1 rounded-full flex items-center justify-center font-mono font-black text-[9.5px] shadow-md border pointer-events-none transition-transform ${isBlue
+                  ? 'bg-sky-500 text-white border-sky-300'
+                  : 'bg-white text-slate-950 border-slate-300'
+                  } ${isHovered || isSelected ? 'scale-125 z-50' : ''}`}
               >
                 {tube.displayId ?? (typeof tube.id === 'string' && tube.id.includes('-') ? tube.id.split('-')[1] : tube.id)}
               </div>
@@ -502,29 +483,26 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
             {!boxesOnly && labelMode === 'compact' && (
               <div
                 style={placement.containerStyle}
-                className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-mono whitespace-nowrap flex items-center gap-1.5 backdrop-blur-md shadow-md pointer-events-none border transition-colors ${
-                  isBlue
-                    ? 'bg-slate-950/90 text-sky-200 border-sky-500/70'
-                    : 'bg-slate-950/90 text-slate-100 border-white/70'
-                } ${isHovered || isSelected ? 'scale-105 border-white text-white z-50 shadow-lg' : ''}`}
+                className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-mono whitespace-nowrap flex items-center gap-1.5 backdrop-blur-md shadow-md pointer-events-none border transition-colors ${isBlue
+                  ? 'bg-slate-950/90 text-sky-200 border-sky-500/70'
+                  : 'bg-slate-950/90 text-slate-100 border-white/70'
+                  } ${isHovered || isSelected ? 'scale-105 border-white text-white z-50 shadow-lg' : ''}`}
               >
                 {/* Connecting guide line straight to the box edge */}
                 <span style={placement.stemStyle} />
 
                 <span className="font-bold flex items-center gap-1">
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      isBlue ? 'bg-sky-400' : 'bg-white'
-                    }`}
+                    className={`w-1.5 h-1.5 rounded-full ${isBlue ? 'bg-sky-400' : 'bg-white'
+                      }`}
                   />
                   <span>#{tube.displayId ?? (typeof tube.id === 'string' && tube.id.includes('-') ? tube.id.split('-')[1] : tube.id)}</span>
                   <span className={isBlue ? 'text-sky-300 font-extrabold' : 'text-slate-100 font-extrabold'}>
                     {tube.role}
                   </span>
                   {tube.tube_color && (
-                    <span className={`px-1 py-0.2 rounded text-[8px] font-black uppercase ${
-                      isBlue ? 'bg-sky-500 text-white' : 'bg-white text-slate-900'
-                    }`}>
+                    <span className={`px-1 py-0.2 rounded text-[8px] font-black uppercase ${isBlue ? 'bg-sky-500 text-white' : 'bg-white text-slate-900'
+                      }`}>
                       {tube.tube_color}
                     </span>
                   )}
@@ -551,65 +529,68 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
               <div
                 onMouseEnter={() => setHoveredTubeId(tube.id)}
                 onMouseLeave={() => setHoveredTubeId(null)}
-                className={`absolute left-1/2 -translate-x-1/2 ${tooltipBelow ? 'top-full' : 'bottom-full'} p-2 rounded-xl bg-slate-950/95 backdrop-blur-lg border border-white/20 text-white shadow-xl z-50 pointer-events-auto min-w-[170px] flex flex-col gap-1 text-[10px] font-mono animate-in fade-in zoom-in-95 duration-100`}
+                className={`absolute left-1/2 -translate-x-1/2 ${tooltipBelow ? 'top-full pt-2' : 'bottom-full pb-2'} z-50 pointer-events-auto`}
               >
-                <div className="flex items-center justify-between pb-1 border-b border-white/10 font-bold">
-                  <span className="flex items-center gap-1">
-                    <span className={`w-2 h-2 rounded-full ${isBlue ? 'bg-sky-400' : 'bg-white'}`} />
-                    <span>{tube.role} #{tube.displayId ?? (typeof tube.id === 'string' && tube.id.includes('-') ? tube.id.split('-')[1] : tube.id)}</span>
-                  </span>
-                  {tube.tube_color && (
-                    <span className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase ${
-                      isBlue ? 'bg-sky-500 text-white' : 'bg-white text-slate-900'
-                    }`}>
-                      {tube.tube_color}
+                <div className="px-3 py-2 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md text-[var(--text-primary)] shadow-[0_12px_30px_-6px_rgba(0,0,0,0.28)] min-w-[180px] flex flex-col gap-1.5 text-[10.5px] font-mono animate-in fade-in zoom-in-95 duration-150">
+                  <div className="flex items-center justify-between gap-3 pb-1.5 border-b border-[var(--border-color)]/60 font-bold">
+                    <span className="flex items-center gap-1.5 text-[var(--accent-pond)] font-extrabold tracking-wide">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${isBlue ? 'bg-sky-500' : 'bg-slate-200 ring-1 ring-slate-400/70 dark:bg-white dark:ring-0'}`} />
+                      <span>{tube.role} #{tube.displayId ?? (typeof tube.id === 'string' && tube.id.includes('-') ? tube.id.split('-')[1] : tube.id)}</span>
                     </span>
+                    {tube.tube_color && (
+                      <span className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase ${isBlue
+                        ? 'bg-sky-500 text-white'
+                        : 'bg-[var(--bg-card-subtle)] text-[var(--text-primary)] border border-[var(--border-color)]'
+                        }`}>
+                        {tube.tube_color}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 text-[var(--text-secondary)]">
+                    <span className="whitespace-nowrap">Width:</span>
+                    <span className="font-bold text-[var(--text-primary)] font-mono">
+                      {typeof tube.width_mm_depth === 'number'
+                        ? `${tube.width_mm_depth.toFixed(2)}mm${tube.width_px != null ? ` (${tube.width_px.toFixed(1)}px)` : ''}`
+                        : typeof tube.width_mm === 'number'
+                          ? `${tube.width_mm.toFixed(2)}mm${tube.width_px != null ? ` (${tube.width_px.toFixed(1)}px)` : ''}`
+                          : typeof tube.width_px === 'number'
+                            ? `${tube.width_px.toFixed(1)}px`
+                            : 'null'}
+                    </span>
+                  </div>
+
+                  {tube.z_mm != null && (
+                    <div className="flex items-center justify-between gap-4 text-[var(--text-secondary)]">
+                      <span className="whitespace-nowrap">Depth (Z):</span>
+                      <span className="font-bold text-[var(--accent-pond)] font-mono">
+                        {tube.z_mm.toFixed(0)}mm
+                      </span>
+                    </div>
+                  )}
+
+                  {/* <div className="flex items-center justify-between text-[var(--text-secondary)]">
+                    <span>Pair:</span>
+                    <span className={tube.pair_id != null ? 'text-emerald-600 dark:text-emerald-400 font-bold font-mono' : 'text-[var(--text-secondary)] font-mono'}>
+                      {tube.pair_id != null ? `Tube #${tube.pair_id}` : 'null'}
+                    </span>
+                  </div> */}
+
+                  {tube.size && (
+                    <div className="flex items-center justify-between gap-4 text-[var(--text-secondary)]">
+                      <span>Size:</span>
+                      <span className={`font-bold ${tube.size === 'BIGGER' ? 'text-rose-600 dark:text-rose-400' : tube.size === 'SMALLER' ? 'text-amber-600 dark:text-yellow-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                        {tube.size}
+                      </span>
+                    </div>
+                  )}
+
+                  {tube.status && tube.status !== 'OK' && (
+                    <div className="mt-0.5 pt-1 border-t border-amber-500/30 text-[9px] text-amber-600 dark:text-amber-300">
+                      {tube.status}
+                    </div>
                   )}
                 </div>
-
-                <div className="flex items-center justify-between text-slate-300">
-                  <span className="whitespace-nowrap">Width:</span>
-                  <span className="font-bold text-white font-mono">
-                    {typeof tube.width_mm_depth === 'number'
-                      ? `${tube.width_mm_depth.toFixed(2)}mm${tube.width_px != null ? ` (${tube.width_px.toFixed(1)}px)` : ''}`
-                      : typeof tube.width_mm === 'number'
-                        ? `${tube.width_mm.toFixed(2)}mm${tube.width_px != null ? ` (${tube.width_px.toFixed(1)}px)` : ''}`
-                        : typeof tube.width_px === 'number'
-                          ? `${tube.width_px.toFixed(1)}px`
-                          : 'null'}
-                  </span>
-                </div>
-
-                {tube.z_mm != null && (
-                  <div className="flex items-center justify-between text-slate-300">
-                    <span className="whitespace-nowrap">Depth (Z):</span>
-                    <span className="font-bold text-cyan-300 font-mono">
-                      {tube.z_mm.toFixed(0)}mm
-                    </span>
-                  </div>
-                )}
-
-                {/* <div className="flex items-center justify-between text-slate-300">
-                  <span>Pair:</span>
-                  <span className={tube.pair_id != null ? 'text-emerald-400 font-bold font-mono' : 'text-slate-400 font-mono'}>
-                    {tube.pair_id != null ? `Tube #${tube.pair_id}` : 'null'}
-                  </span>
-                </div> */}
-
-                {tube.size && (
-                  <div className="flex items-center justify-between text-slate-300">
-                    <span>Size:</span>
-                    <span className={`font-bold ${tube.size === 'BIGGER' ? 'text-rose-400' : tube.size === 'SMALLER' ? 'text-yellow-400' : 'text-emerald-400'}`}>
-                      {tube.size}
-                    </span>
-                  </div>
-                )}
-
-                {tube.status && tube.status !== 'OK' && (
-                  <div className="mt-0.5 pt-0.5 border-t border-amber-500/30 text-[9px] text-amber-300">
-                    {tube.status}
-                  </div>
-                )}
               </div>
             )}
           </div>

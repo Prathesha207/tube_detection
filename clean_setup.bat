@@ -22,15 +22,9 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
-set "SETUP_SCRIPT="
-if exist "%~dp0backend\setup_windows.ps1" (
-    set "SETUP_SCRIPT=%~dp0backend\setup_windows.ps1"
-) else if exist "%~dp0vision-ai-backend\setup_windows.ps1" (
-    set "SETUP_SCRIPT=%~dp0vision-ai-backend\setup_windows.ps1"
-)
-
-if "%SETUP_SCRIPT%"=="" (
-    echo [ERROR] setup_windows.ps1 could not be found in backend\ or vision-ai-backend\.
+set "SETUP_SCRIPT=%~dp0backend\setup_windows.ps1"
+if not exist "!SETUP_SCRIPT!" (
+    echo [ERROR] setup_windows.ps1 could not be found in backend\.
     pause
     exit /b 1
 )

@@ -1,17 +1,24 @@
-# config.yaml - tube head/tail + wrapper trace with depth (XYZ)
-model_path: ../model/tube_colour_new_with_wrapper_best.pt
+#config.yaml - tube head/tail + wrapper trace with depth (XYZ)
+# heads / tails (WHERE they are) come only from this model:
+model_path: ../model/head_tail_prediction.pt
+# tubes, wrapper AND the colour of every head/tail (head_white / head_blue / tail_white / tail_blue):
+tube_model_path: ../model/tube_colour_new_with_wrapper_best.pt
+color_match: 0.3          # overlap needed to pair a head/tail with the colour model's end at the same spot
+color_end_conf: 0.25      # colour model's head_*/tail_* count for the COLOUR from this confidence on
 video: null
 device: "0"
-
+ 
 # 1. model input (unchanged)
 gray: false
 tile: 0
 imgsz: 1280
 scale: 1.0
-
+ 
 # 2. confidence per class (unchanged; wrapper uses conf)
 conf: 0.3
 class_conf:
+  head: 0.5               # head/tail model (epoch40.pt) - use ITS class names here
+  tail: 0.2
   head_white: 0.5
   head_blue: 0.5
   tail_white: 0.2
@@ -21,11 +28,11 @@ class_conf:
   wrapper: 0.15
 # 3. overlap removal inside the model (unchanged)
 iou: 0.7
-
+ 
 # 4. confirmation (instant single-frame detection for real-time live sync, no multi-frame lag)
-min_frames: 3
+min_frames: 1
 min_frames_tail: null
-
+ 
 # 5. duplicate cleanup for heads/tails (unchanged)
 merge_iou: 0.3
 merge_contain: 0.6
@@ -33,18 +40,22 @@ merge_gap: 0
 cross_role_contain: 0
 max_heads: 0
 max_tails: 0
-
-# 6. tubes (immediate display, zero hold to strictly prevent ghost masks)
+ 
+# 6. tubes - steady while still, instant when moving
 tube_merge_any_class: true
 track_tubes: true
-tube_min_frames: 1
-tube_hold: 0
+tube_min_frames: 2        # a tube must be seen 2 frames before it shows (kills one-frame ghosts like #8)
+tube_hold: 5              # model misses a known tube for <= 5 frames -> keep it + its last trace,
+                          # ONLY while the scene is still (see tube_hold_still_px)
+tube_hold_still_px: 4     # tubes moving > 4 px/frame -> no hold at all: a lost tube disappears at once
+tube_keep_conf: 0.5       # a tube already tracked stays while conf >= 0.5 x class_conf (0.15);
+                          # a NEW tube still needs the full 0.30
 tube_match_iou: 0.2
 tube_match_grow: 15
 
 # 7. whole frame, no ROI (unchanged)
 roi_json: null
-
+ 
 # 8. depth / 3D  (X right, Y down, Z forward, metres, origin = RGB camera)
 depth_video: auto
 camera_matrix:
@@ -55,12 +66,18 @@ calib_width: 1920
 calib_height: 1080
 depth_scale: 0.001        # depth video in millimetres
 depth_smooth: 15          # XYZ = median over the last 15 frames of the same end / trace
-
+hide_no_depth: true       # depth video passed: heads/tails without a Z value are not shown / counted
+ 
 # 9. trace out of the wrapper: pixels ALONG the tube, from where it leaves the wrapper
-trace_px: 35
+trace_px: 100
 trace_wrapper_gap: 4      # px: start this far outside the wrapper edge
 trace_path_step_px: 0     # e.g. 25 -> also XYZ every 25 px along the trace ("path_xyz")
-
+trace_still_px: 6         # exit point moved <= 6 px -> still: trace end = steadiest of the last 15 frames
+trace_still_frames: 15    # moved more -> follows the new position in the same frame (no lag)
+trace_min_px: 0           # keep every trace, even 5-10 px long
+trace_min_area: 10        # px²: smallest tube piece outside the wrapper that gets a trace
+trace_dedupe_px: 10       # two traces starting within 10 px = the same exit: shown once, older tube id
+ 
 # 10. speed (none of these change what the model sees)
 half: true                # FP16 on the GPU. Set false once and compare counts if in doubt
 prefetch: true            # decode the next RGB + depth frame while the GPU works

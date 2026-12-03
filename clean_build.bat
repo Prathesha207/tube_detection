@@ -13,10 +13,17 @@ cd /d "%~dp0"
 REM ── 1. Kill any running backend / frontend processes ──
 echo [1/6] Killing stale processes...
 set "BACKEND_DIR=backend"
-if not exist "%~dp0backend" set "BACKEND_DIR=vision-ai-backend"
-
 set "FRONTEND_DIR=frontend"
-if not exist "%~dp0frontend" set "FRONTEND_DIR=vision-ai-frontend"
+if not exist "%~dp0backend" (
+    echo [ERROR] backend directory not found.
+    pause
+    exit /b 1
+)
+if not exist "%~dp0frontend" (
+    echo [ERROR] frontend directory not found.
+    pause
+    exit /b 1
+)
 
 taskkill /F /IM "vision-monitor.exe" 2>nul
 taskkill /F /IM "backend.exe" 2>nul

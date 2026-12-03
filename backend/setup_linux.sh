@@ -1,19 +1,15 @@
 #!/usr/bin/env bash
 # Install the backend and frontend correctly on a Linux development machine.
-# Run from vision-ai-backend after both sibling folders are present.
+# Run from backend/ after both sibling folders (backend/ and frontend/) are present.
 set -euo pipefail
 
 BACKEND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -d "$BACKEND_DIR/../frontend" ]]; then
-  FRONTEND_DIR="$(cd "$BACKEND_DIR/../frontend" && pwd)"
-else
-  FRONTEND_DIR="$(cd "$BACKEND_DIR/../vision-ai-frontend" && pwd)"
-fi
+FRONTEND_DIR="$(cd "$BACKEND_DIR/../frontend" 2>/dev/null && pwd || true)"
 VENV_DIR="$BACKEND_DIR/.venv"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
-if [[ ! -f "$FRONTEND_DIR/package.json" ]]; then
-  echo "Frontend folder with package.json must be beside backend folder."
+if [[ -z "$FRONTEND_DIR" || ! -f "$FRONTEND_DIR/package.json" ]]; then
+  echo "frontend folder with package.json must be beside backend folder."
   exit 1
 fi
 
@@ -69,21 +65,6 @@ if python -c "import torch; assert not torch.cuda.is_available()" 2>/dev/null; t
   fi
 fi
 
-# The base requirements remain portable. Install dependencies WITHOUT generic CPU torch or ultralytics pulling it
-grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
-python -m pip install --no-deps "ultralytics>=8.3.0"
-clean_venv_torch
-
-# Automatically install latest head_tail_analyzer wheel
-WHL_DIR="$BACKEND_DIR/app/ml/whl"
-if [[ -d "$WHL_DIR" ]]; then
-  LATEST_WHL=$(find "$WHL_DIR" -maxdepth 1 -name "head_tail_analyzer*.whl" 2>/dev/null | sort -V | tail -n 1)
-  if [[ -n "$LATEST_WHL" ]]; then
-    echo "Installing ML wheel: $(basename "$LATEST_WHL")..."
-    python -m pip install --force-reinstall --no-deps "$LATEST_WHL"
-  fi
-fi
-
 # Detect whether this machine has an NVIDIA GPU (Desktop PCIe, DGX Spark, or Jetson Tegra)
 HAS_NVIDIA_GPU=0
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
@@ -94,21 +75,22 @@ elif python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; th
   HAS_NVIDIA_GPU=1
 fi
 
+# 1. Configure / Install PyTorch + torchvision FIRST (before requirements.txt / ultralytics)
 if [[ "$HAS_NVIDIA_GPU" == "1" ]]; then
-  echo "NVIDIA GPU detected; configuring CUDA-enabled PyTorch..."
-  if python -c "import torch; x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
+  echo "NVIDIA GPU detected; configuring CUDA-enabled PyTorch FIRST..."
+  if python -c "import torch, torchvision; x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
     echo "✓ CUDA-enabled PyTorch is already operational:"
     python -c "import torch; print(f'  PyTorch: {torch.__version__} | GPU: {torch.cuda.get_device_name(0)}')"
   else
     # Check if host system python had CUDA PyTorch but the venv has a shadowed CPU torch
     if "$PYTHON_EXEC" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
       echo "✓ Host Python ($PYTHON_EXEC) has CUDA PyTorch. Removing shadowed venv torch..."
-      python -m pip uninstall -y torch torchvision 2>/dev/null || true
+      clean_venv_torch
     elif [[ "$(uname -m)" == "x86_64" ]]; then
-      echo "Installing official CUDA PyTorch for NVIDIA GPU (cu126/cu124)..."
-      PYTORCH_CUDA_INDEX="${PYTORCH_CUDA_INDEX:-https://download.pytorch.org/whl/cu126}"
+      echo "Installing official CUDA PyTorch for NVIDIA GPU (cu128/cu124)..."
+      PYTORCH_CUDA_INDEX="${PYTORCH_CUDA_INDEX:-https://download.pytorch.org/whl/cu128}"
       python -m pip install --force-reinstall --index-url "$PYTORCH_CUDA_INDEX" torch torchvision || {
-        echo "cu126 wheel fallback; trying cu124..."
+        echo "cu128 wheel fallback; trying cu124..."
         python -m pip install --force-reinstall --index-url "https://download.pytorch.org/whl/cu124" torch torchvision
       }
     else
@@ -120,12 +102,32 @@ if [[ "$HAS_NVIDIA_GPU" == "1" ]]; then
   if python -c "import torch; assert not torch.cuda.is_available()" 2>/dev/null; then
     if "$PYTHON_EXEC" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
       echo "✓ Cleaning shadowed CPU PyTorch in venv..."
-      python -m pip uninstall -y torch torchvision 2>/dev/null || true
+      clean_venv_torch
     fi
   fi
 else
-  echo "No NVIDIA GPU detected; using standard PyTorch."
+  echo "No NVIDIA GPU detected; installing standard PyTorch FIRST..."
   python -m pip install torch torchvision
+fi
+
+# 2. Install remaining dependencies WITHOUT overwriting CUDA PyTorch
+grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | python -m pip install -r /dev/stdin
+python -m pip install --no-deps "ultralytics>=8.3.0,<8.4.80"
+if [[ "$HAS_NVIDIA_GPU" == "1" ]] && "$PYTHON_EXEC" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+  # Only purge venv torch if we're relying on host CUDA PyTorch via --system-site-packages
+  if python -c "import torch; assert not torch.cuda.is_available()" 2>/dev/null; then
+    clean_venv_torch
+  fi
+fi
+
+# 3. Automatically install latest head_tail_analyzer wheel
+WHL_DIR="$BACKEND_DIR/app/ml/whl"
+if [[ -d "$WHL_DIR" ]]; then
+  LATEST_WHL=$(find "$WHL_DIR" -maxdepth 1 -name "head_tail_analyzer*.whl" 2>/dev/null | sort -V | tail -n 1)
+  if [[ -n "$LATEST_WHL" ]]; then
+    echo "Installing ML wheel: $(basename "$LATEST_WHL")..."
+    python -m pip install --force-reinstall --no-deps "$LATEST_WHL"
+  fi
 fi
 
 # Check Luxonis OAK camera udev rules on Linux

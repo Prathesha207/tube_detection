@@ -140,6 +140,7 @@ class OakCameraService:
         self.current_contrast: int = 50
         self.current_fps: float = 0.0
         self._configured_fps: int = 30
+        self._actual_raw_fps: int = 30
         self.current_exposure_us: int = 8000  # Starter preset; tune/calibrate on the installed setup.
         self._ae_limit_us = 10000
         self.current_gain: int = 400
@@ -201,8 +202,7 @@ class OakCameraService:
                     if cam.control_mode:
                         self.control_mode = cam.control_mode
                     if cam.exposure is not None:
-                        exp_val = float(cam.exposure)
-                        self.current_exposure_us = int(exp_val * 1000) if exp_val <= 1000 else int(exp_val)
+                        self.current_exposure_us = self._parse_exposure_us(cam.exposure)
                     if cam.gain is not None:
                         self.current_gain = int(cam.gain)
                     if cam.focus is not None:
@@ -435,8 +435,7 @@ class OakCameraService:
                     raise cam_err
 
             try:
-                exposure = int(config.exposure if config.exposure is not None else 8)
-                exposure = exposure * 1000 if exposure <= 1000 else exposure
+                exposure = self._parse_exposure_us(config.exposure if config.exposure is not None else 8)
                 gain = max(100, min(1600, int(config.gain if config.gain is not None else 400)))
                 focus = int(config.focus) if config.focus is not None else None
                 if control_mode == "auto" and exposure == 16000 and gain == 400 and focus == 120:
@@ -451,17 +450,10 @@ class OakCameraService:
             self.current_gain = gain
             self.current_focus = focus if (focus is not None and focus > 0) else 120
             self.focus_available = True
-            self.current_brightness = int(config.brightness or 0)
-            self.current_contrast = int(config.contrast if config.contrast is not None else 50)
+            self.current_brightness = max(-50, min(50, int(config.brightness or 0)))
+            self.current_contrast = max(0, min(100, int(config.contrast if config.contrast is not None else 50)))
             self.auto_exposure_enabled = self.auto_focus_enabled = False
-            init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-            if focus is not None:
-                init_ctrl.setManualFocus(focus)
-            init_ctrl.setManualExposure(self.current_exposure_us, gain)
-            hw_b = max(-10, min(10, int(round(self.current_brightness / 5.0))))
-            hw_c = max(-10, min(10, int(round((self.current_contrast - 50) / 5.0))))
-            init_ctrl.setBrightness(hw_b)
-            init_ctrl.setContrast(hw_c)
+            self._populate_fixed_control(init_ctrl)
             logger.info(f"[PIPELINE] {control_mode} fixed preset: exp={self.current_exposure_us}us, gain={gain}, focus={focus}")
 
             is_usb2 = False
@@ -479,6 +471,7 @@ class OakCameraService:
                     pass
 
             raw_fps = min(fps, 10) if is_usb2 else fps
+            self._actual_raw_fps = raw_fps
 
             # --- Depth node setup ---
             stereo_node = None
@@ -1201,7 +1194,7 @@ class OakCameraService:
                     logger.error(f"[SYNC-CAPTURE] getCvFrame failed: {cv_err}")
                     continue
 
-                if (self.current_brightness != 0) or (self.current_contrast not in (0, 50)):
+                if not self._is_tone_neutral():
                     bgr_frame = self._apply_adjustments(bgr_frame)
 
                 # 2. Depth Frame extraction & shape verification
@@ -1341,7 +1334,7 @@ class OakCameraService:
                 # If tone adjustments (brightness/contrast) are active, _convert_loop produces
                 # and pushes the adjusted JPEG to clients. _mjpeg_loop only pushes in neutral mode
                 # to provide zero-CPU hardware encoding without duplicate frame delivery.
-                is_neutral = (self.current_brightness == 0) and (self.current_contrast in (0, 50))
+                is_neutral = self._is_tone_neutral()
                 if is_neutral:
                     self._latest_jpeg = jpeg
                     has_subscribers = bool(self._stream_subscribers) or (self._stream_queue is not None)
@@ -1465,14 +1458,35 @@ class OakCameraService:
         rec.add_nv12_frame(y_plane, uv_plane, cam_ts_sec=cam_ts_sec, seq_num=seq_num)
         return True
 
+    @staticmethod
+    def _parse_exposure_us(value: int | float) -> int:
+        """Convert milliseconds (<= 1000) or microseconds (> 1000) to integer microseconds."""
+        exp_val = float(value)
+        return int(round(exp_val * 1000.0)) if exp_val <= 1000.0 else int(round(exp_val))
+
+    def _is_tone_neutral(self) -> bool:
+        """Return True when brightness (0) and contrast (50) require no software tone pass."""
+        return self.current_brightness == 0 and self.current_contrast == 50
+
+    def _populate_fixed_control(self, ctrl: dai.CameraControl) -> None:
+        """Populate fixed manual focus/exposure/gain and keep hardware ISP tone neutral."""
+        ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
+        if self.current_focus is not None:
+            ctrl.setManualFocus(self.current_focus)
+        ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
+        # Tone (brightness/contrast) is applied once in software (_apply_adjustments)
+        # across stream, inference, and recording so effects are never double-applied.
+        ctrl.setBrightness(0)
+        ctrl.setContrast(0)
+
     def _apply_adjustments(self, frame: np.ndarray) -> np.ndarray:
         c = self.current_contrast
         b = self.current_brightness
 
-        if (c <= 0 or c == 50) and b == 0:
+        if c == 50 and b == 0:
             return frame
 
-        alpha = (float(c) / 50.0) if (c > 0 and c != 50) else 1.0
+        alpha = max(0.0, float(c) / 50.0)
         # Formula: I' = alpha * (I - 128) + 128 + b = alpha * I + (b + 128 * (1 - alpha))
         beta = float(b) + (128.0 * (1.0 - alpha) if alpha != 1.0 else 0.0)
 
@@ -1567,7 +1581,7 @@ class OakCameraService:
                     except Exception:
                         pass
 
-                    is_neutral = (self.current_brightness == 0) and (self.current_contrast in (0, 50))
+                    is_neutral = self._is_tone_neutral()
                     # Fast path: feed raw sensor NV12 planes directly into FFV1 (no BGR conversion)
                     if getattr(rec, "is_raw_nv12", False) and is_neutral:
                         if self._feed_lossless_recording(rec, pkt, cam_ts_sec=cam_ts_sec, seq_num=seq_num):
@@ -1624,10 +1638,10 @@ class OakCameraService:
                     logger.info(f"[CONVERT] First frame received — shape={raw_bgr.shape} | ae_limit_us={self._ae_limit_us} | configured_fps={self._configured_fps}")
                     _first_frame_logged = True
 
-                is_neutral = (self.current_brightness == 0) and (self.current_contrast in (0, 50))
+                is_neutral = self._is_tone_neutral()
                 display_bgr = raw_bgr if is_neutral else self._apply_adjustments(raw_bgr)
 
-                if self.control_mode == "auto" and not self._calibrating:
+                if self.control_mode == "auto" and not self._calibrating and self._active_recording is None:
                     self._run_monitor(display_bgr)
                 elif self.control_mode == "manual":
                     self._monitor_baseline_sharpness = None
@@ -1830,14 +1844,7 @@ class OakCameraService:
         self.auto_exposure_enabled = self.auto_focus_enabled = False
         self._monitor_baseline_sharpness = None
         ctrl = dai.CameraControl()
-        ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-        if self.current_focus is not None:
-            ctrl.setManualFocus(self.current_focus)
-        ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-        hw_b = max(-10, min(10, int(round(self.current_brightness / 5.0))))
-        hw_c = max(-10, min(10, int(round((self.current_contrast - 50) / 5.0))))
-        ctrl.setBrightness(hw_b)
-        ctrl.setContrast(hw_c)
+        self._populate_fixed_control(ctrl)
         try:
             if self._control_queue is not None and self._is_running and self.is_connected:
                 self._control_queue.send(ctrl)
@@ -1847,7 +1854,7 @@ class OakCameraService:
         return {"status": "ok", **self._camera_settings()}
 
     def update_controls(
-        self, exposure: int | None = None, gain: int | None = None,
+        self, exposure: int | float | None = None, gain: int | None = None,
         focus: int | None = None, brightness: int | None = None,
         contrast: int | None = None, auto_focus: bool | None = None,
         auto_exposure: bool | None = None, control_mode: str | None = None,
@@ -1860,7 +1867,10 @@ class OakCameraService:
         requested_mode = (control_mode or "").lower()
         if requested_mode in {"auto", "manual"}:
             self.control_mode = requested_mode
-        if requested_mode == "manual" or (not requested_mode and any(v is not None for v in (exposure, gain, focus))):
+        if requested_mode == "manual" or (
+            not requested_mode
+            and any(v is not None for v in (exposure, gain, focus, brightness, contrast))
+        ):
             self.control_mode = "manual"
         if brightness is not None:
             self.current_brightness = max(-50, min(50, int(brightness)))
@@ -1872,8 +1882,7 @@ class OakCameraService:
             self.current_focus = max(0, min(255, int(focus)))
             self.focus_available = True
         if exposure is not None:
-            value = int(exposure)
-            exp_us = value * 1000 if value <= 1000 else value
+            exp_us = self._parse_exposure_us(exposure)
             max_us = max(1000, int(1_000_000 / max(self._configured_fps, 1)))
             self.current_exposure_us = max(100, min(max_us, exp_us))
         self.auto_exposure_enabled = self.auto_focus_enabled = False
@@ -1881,12 +1890,7 @@ class OakCameraService:
         if not self._is_running or not self.is_connected or self._control_queue is None:
             return
         ctrl = dai.CameraControl()
-        ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-        if self.current_focus is not None:
-            ctrl.setManualFocus(self.current_focus)
-        ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-        ctrl.setBrightness(max(-10, min(10, int(round(self.current_brightness / 5.0)))))
-        ctrl.setContrast(max(-10, min(10, int(round((self.current_contrast - 50) / 5.0)))))
+        self._populate_fixed_control(ctrl)
         try:
             self._control_queue.send(ctrl)
         except Exception as ctrl_err:
@@ -1951,6 +1955,8 @@ class OakCameraService:
             if self.current_focus is not None:
                 lock.setManualFocus(self.current_focus)
             lock.setManualExposure(exp_us, iso)
+            lock.setBrightness(0)
+            lock.setContrast(0)
             self._control_queue.send(lock)
             locked = True
             
@@ -2950,6 +2956,13 @@ class OakCameraService:
                 logger.warning(f"[RECORD] Resolution adjusted to actual frame size: {actual_w}x{actual_h}")
                 width, height = actual_w, actual_h
 
+        actual_fps = float(getattr(self, "_actual_raw_fps", 0) or self._configured_fps or fps or 30.0)
+        if abs(float(fps or 0) - actual_fps) > 0.01:
+            logger.warning(
+                f"[RECORD] Requested FPS {fps} differs from active camera capture FPS {actual_fps} — overriding to match camera."
+            )
+            fps = actual_fps
+
         logger.info(f"[RECORD] Starting recording — session: {session_id}, {width}x{height} @ {fps}fps | format={rec_fmt}")
         logger.info(f"[RECORD] Pipeline running: {self._is_running}")
         logger.info(f"[RECORD] Threads — mjpeg: {bool(self._mjpeg_thread and self._mjpeg_thread.is_alive())} | hires: {bool(self._hires_thread and self._hires_thread.is_alive())} | convert: {bool(self._convert_thread and self._convert_thread.is_alive())}")
@@ -3113,8 +3126,8 @@ class OakCameraService:
                         else:
                             return {"status": "error", "message": self._last_connection_error or "Device connection failed"}
 
-                self.current_brightness = int(config.brightness or 0)
-                self.current_contrast = int(config.contrast if config.contrast is not None and config.contrast != 0 else 50)
+                self.current_brightness = max(-50, min(50, int(config.brightness or 0)))
+                self.current_contrast = max(0, min(100, int(config.contrast if config.contrast is not None else 50)))
 
                 depth_attempted = self._depth_enabled
                 build_ok = False
@@ -3267,21 +3280,18 @@ class OakCameraService:
     # ==================== Fixed-control Runtime Enforcement ====================
 
     def _enforce_fixed_controls(self) -> None:
-        """Re-send fixed focus, exposure, brightness and contrast through the runtime control queue."""
+        """Re-send fixed focus and exposure/gain with neutral hardware tone through the runtime control queue."""
         if not self._is_running or not self.is_connected or self._control_queue is None:
             return
         try:
             ctrl = dai.CameraControl()
-            ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-            if self.current_focus is not None:
-                ctrl.setManualFocus(self.current_focus)
-            ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-            hw_b = max(-10, min(10, int(round(self.current_brightness / 5.0))))
-            hw_c = max(-10, min(10, int(round((self.current_contrast - 50) / 5.0))))
-            ctrl.setBrightness(hw_b)
-            ctrl.setContrast(hw_c)
+            self._populate_fixed_control(ctrl)
             self._control_queue.send(ctrl)
-            logger.info(f"[CONTROL] Fixed controls sent after pipeline startup — brightness={hw_b} contrast={hw_c}")
+            logger.info(
+                f"[CONTROL] Fixed controls sent after pipeline startup — exp={self.current_exposure_us}us "
+                f"gain={self.current_gain} focus={self.current_focus} "
+                f"(sw brightness={self.current_brightness} contrast={self.current_contrast})"
+            )
         except Exception as e:
             if "closed" in str(e).lower() or "xlink" in str(e).lower():
                 self._on_device_lost("Control queue closed during fixed-control enforcement")

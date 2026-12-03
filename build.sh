@@ -16,11 +16,11 @@ for arg in "$@"; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-if [[ -d "$SCRIPT_DIR/backend" ]]; then
-  cd "$SCRIPT_DIR/backend"
-else
-  cd "$SCRIPT_DIR/vision-ai-backend"
+if [[ ! -d "$SCRIPT_DIR/backend" ]]; then
+  echo "[ERROR] backend directory not found at $SCRIPT_DIR/backend"
+  exit 1
 fi
+cd "$SCRIPT_DIR/backend"
 chmod +x build_linux_desktop.sh
 USE_CUDA="${USE_CUDA:-1}" ./build_linux_desktop.sh "${FILTERED_ARGS[@]}"
 

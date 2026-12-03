@@ -4,12 +4,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 BACKEND_DIR="$ROOT_DIR/backend"
-if [[ ! -d "$BACKEND_DIR" ]]; then
-  BACKEND_DIR="$ROOT_DIR/vision-ai-backend"
-fi
 FRONTEND_DIR="$ROOT_DIR/frontend"
-if [[ ! -d "$FRONTEND_DIR" ]]; then
-  FRONTEND_DIR="$ROOT_DIR/vision-ai-frontend"
+if [[ ! -d "$BACKEND_DIR" || ! -d "$FRONTEND_DIR" ]]; then
+  echo "[ERROR] backend and frontend directories must exist in $ROOT_DIR"
+  exit 1
 fi
 
 echo "========================================================"

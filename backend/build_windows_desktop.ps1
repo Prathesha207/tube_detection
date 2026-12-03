@@ -10,11 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $BackendDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = Split-Path -Parent $BackendDir
-$FrontendDir = if (Test-Path (Join-Path $ProjectRoot 'frontend')) {
-  Join-Path $ProjectRoot 'frontend'
-} else {
-  Join-Path $ProjectRoot 'vision-ai-frontend'
-}
+$FrontendDir = Join-Path $ProjectRoot 'frontend'
 $ReleaseVenv = if (Test-Path (Join-Path $BackendDir '.venv')) {
   Join-Path $BackendDir '.venv'
 } else {
@@ -39,17 +35,26 @@ $VenvPython = Join-Path $ReleaseVenv 'Scripts\python.exe'
 if ($Acceleration -eq 'auto') {
   $HasNvidia = $false
   $ComputeCap = 0.0
+  $DriverVersion = $null
 
   # 1. Primary detection: nvidia-smi (reliable for Optimus laptops and all NVIDIA drivers)
-  $SmiOutput = & nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null
+  $SmiOutput = & nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader 2>$null
   if ($LASTEXITCODE -eq 0 -and $null -ne $SmiOutput) {
     $HasNvidia = $true
-    $ComputeCaps = $SmiOutput | ForEach-Object {
+    $GpuDetails = $SmiOutput | ForEach-Object {
         $parts = $_ -split ','
-        if ($parts.Count -ge 2) { [float]$parts[1].Trim() } else { 0.0 }
+        if ($parts.Count -ge 3) {
+          [PSCustomObject]@{
+            ComputeCap = [float]$parts[1].Trim()
+            DriverVersion = [version]$parts[2].Trim()
+          }
+        }
     }
-    if ($ComputeCaps) { $ComputeCap = ($ComputeCaps | Measure-Object -Maximum).Maximum }
-    Write-Host "nvidia-smi detected NVIDIA GPU(s) with max Compute Capability: $ComputeCap"
+    if ($GpuDetails) {
+      $ComputeCap = ($GpuDetails | Measure-Object -Property ComputeCap -Maximum).Maximum
+      $DriverVersion = ($GpuDetails | Select-Object -First 1).DriverVersion
+    }
+    Write-Host "nvidia-smi detected NVIDIA GPU(s) with max Compute Capability: $ComputeCap; driver: $DriverVersion"
   } else {
     # 2. Fallback detection: WMI
     $NvidiaGpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "NVIDIA" }
@@ -61,18 +66,20 @@ if ($Acceleration -eq 'auto') {
 
   if ($HasNvidia) {
     $Acceleration = 'cuda'
-    
-    # 3. Target appropriate CUDA wheels based on Compute Capability
-    # sm_120 (12.0) = Blackwell (RTX 50-series) -> cu126+
-    # sm_89 (8.9) = Ada Lovelace (RTX 40-series) -> cu124
-    if ($ComputeCap -ge 12.0) {
-      $TargetCuda = "cu126"
-      $CudaIndex = "https://download.pytorch.org/whl/cu126"
-      Write-Host "Targeting CUDA 12.6+ (cu126) for Blackwell (RTX 50-series) support."
-    } elseif ($ComputeCap -ge 8.9) {
+    if ($DriverVersion -and $DriverVersion -ge [version]'572.61') {
+      $TargetCuda = "cu128"
+      $CudaIndex = "https://download.pytorch.org/whl/cu128"
+      Write-Host "Targeting CUDA 12.8 (cu128) for PyTorch 2.7+ (RTX 30/40/50 support)."
+    } elseif ($ComputeCap -ge 12.0) {
+      throw "NVIDIA driver $DriverVersion is too old for Blackwell CUDA 12.8+ support (requires >= 572.61)."
+    } elseif ($ComputeCap -ge 8.9 -and (-not $DriverVersion -or $DriverVersion -ge [version]'551.61')) {
       $TargetCuda = "cu124"
       $CudaIndex = "https://download.pytorch.org/whl/cu124"
       Write-Host "Targeting CUDA 12.4 (cu124) for Ada/Ampere optimization."
+    } elseif ($DriverVersion -and $DriverVersion -lt [version]'527.41') {
+      $TargetCuda = "cu118"
+      $CudaIndex = "https://download.pytorch.org/whl/cu118"
+      Write-Host "Targeting CUDA 11.8 (cu118) for older NVIDIA driver compatibility."
     } else {
       $TargetCuda = "cu121"
       $CudaIndex = "https://download.pytorch.org/whl/cu121"
@@ -84,11 +91,14 @@ if ($Acceleration -eq 'auto') {
     Write-Host "No NVIDIA GPU detected on build host; targeting CPU acceleration."
   }
 } else {
-  $TargetCuda = if ($Acceleration -eq 'cuda') { "cu121" } else { "cpu" }
-  $CudaIndex = if ($Acceleration -eq 'cuda') { "https://download.pytorch.org/whl/cu121" } else { "https://download.pytorch.org/whl/cpu" }
+  $TargetCuda = if ($Acceleration -eq 'cuda') { "cu128" } else { "cpu" }
+  $CudaIndex = if ($Acceleration -eq 'cuda') { "https://download.pytorch.org/whl/cu128" } else { "https://download.pytorch.org/whl/cpu" }
 }
 
-if ($env:PYTORCH_CUDA_INDEX) { $CudaIndex = $env:PYTORCH_CUDA_INDEX }
+if ($env:PYTORCH_CUDA_INDEX) {
+  $CudaIndex = $env:PYTORCH_CUDA_INDEX
+  if ($CudaIndex -match '/(cu\d+)$') { $TargetCuda = $Matches[1] }
+}
 
 # Verify PyTorch and TorchVision status safely without triggering NativeCommandError on stderr
 $CurrentTorchVer = try {
@@ -120,7 +130,11 @@ if ($Acceleration -eq 'cuda') {
   }
 }
 
-& $VenvPython -m pip install --prefer-binary -r (Join-Path $BackendDir 'requirements.txt')
+if ($Acceleration -eq 'cuda') {
+  & $VenvPython -m pip install --prefer-binary --extra-index-url $CudaIndex -r (Join-Path $BackendDir 'requirements.txt')
+} else {
+  & $VenvPython -m pip install --prefer-binary -r (Join-Path $BackendDir 'requirements.txt')
+}
 if ($LASTEXITCODE -ne 0) { throw 'Failed to install backend requirements.' }
 # Install latest head_tail_analyzer wheel
 $WhlDir = Join-Path $BackendDir 'app\ml\whl'
@@ -153,7 +167,9 @@ if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backe
       '--collect-all', 'app', '--collect-all', 'fastapi', '--collect-all', 'starlette', '--collect-all', 'uvicorn',
       '--collect-all', 'sqlalchemy', '--collect-all', 'cv2', '--collect-all', 'torch', '--collect-all', 'torchvision',
       '--collect-all', 'ultralytics', '--collect-all', 'depthai',
-      '--collect-all', 'av', '--collect-all', 'scipy', '--collect-all', 'imageio_ffmpeg',
+      '--collect-all', 'av', '--collect-all', 'scipy', '--collect-all', 'skimage', '--collect-all', 'imageio_ffmpeg',
+      '--hidden-import', 'head_tail_analyzer.main',
+      '--hidden-import', 'head_tail_analyzer.run_video_frames',
       '--collect-all', 'head_tail_analyzer'
     )
     & $VenvPython -m PyInstaller @PyInstallerArgs
@@ -189,7 +205,6 @@ try {
   Remove-Item -LiteralPath (Join-Path $FrontendDir 'dist_app\win-unpacked') -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.nsis.7z*') -Force -ErrorAction SilentlyContinue
   Remove-Item -Path (Join-Path $FrontendDir 'dist_app\Vision-Monitor*') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\Vision-AI*') -Recurse -Force -ErrorAction SilentlyContinue
 
   if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
     & npm.cmd ci --include=optional

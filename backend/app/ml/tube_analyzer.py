@@ -10,18 +10,19 @@ THE WHEEL DOES THE ML. This file only adds what a backend needs around it:
     * per-session ROI (drawn by the user) applied between frames
     * per-frame calls and backend timing metadata
 
-Per frame it makes ONE call into the wheel, exactly the call the wheel's own CLI /
-``HeadTailAnalyzer`` makes::
+Per frame it delegates to ``head_tail_analyzer.main.HeadTailAnalyzer`` (``process_frame`` /
+``process_frame_annotated``), which calls::
 
     result, annotated = rvf.analyze_frame(entry, frame, state, roi, cfg, frame_number,
-                                          annotate=..., masks=...)
+                                          annotate=..., masks=..., tube=...)
 
-so detection, tiling, merging, tracking, widths, Bigger/Smaller/Same, ``bigger_tube``,
-counts, ``fps``, ``frame_total``, ``video_fps`` and the drawn picture all come from the
-wheel. Nothing in this file computes or invents a detection, a width, a size verdict or a
-frame rate. Settings come from config.yaml through the wheel's own loader
-(``rvf.load_stream_config``), so the same config.yaml gives the same settings here and in
-the CLI. ``TubeAnalyzer.describe_settings()`` prints what is actually in use.
+so detection, 2-model support (``tube_model_path``), tiling, merging, tracking, widths,
+Bigger/Smaller/Same, ``bigger_tube``, counts, ``fps``, ``frame_total``, ``video_fps`` and
+the drawn picture all come from the wheel. Nothing in this file computes or invents a
+detection, a width, a size verdict or a frame rate. Settings come from config.yaml through
+the wheel's own loader (``HeadTailAnalyzer`` / ``rvf.load_stream_config``), so the same
+config.yaml gives the same settings here and in the CLI. ``TubeAnalyzer.describe_settings()``
+prints what is actually in use.
 
 The installed wheel is REQUIRED. If it is missing or lacks the required API, startup fails.
 
@@ -74,6 +75,7 @@ _REQUIRED_WHEEL_FUNCS = (
 logger = logging.getLogger("tube-analyzer")
 
 rvf = None
+HeadTailAnalyzer = None
 _WHEEL_ERROR = None
 WHEEL_INFO: Dict[str, Any] = {}
 
@@ -82,10 +84,12 @@ try:
     import head_tail_analyzer as _hta
     try:
         from head_tail_analyzer import run_video_frames as _wheel_rvf
+        from head_tail_analyzer.main import HeadTailAnalyzer as _WheelHTA
     except Exception:
         # A frozen package can expose the submodule only through importlib.
         import importlib
         _wheel_rvf = importlib.import_module("head_tail_analyzer.run_video_frames")
+        _WheelHTA = importlib.import_module("head_tail_analyzer.main").HeadTailAnalyzer
     _missing = [n for n in _REQUIRED_WHEEL_FUNCS if not hasattr(_wheel_rvf, n)]
     if "analyze_frame" in dir(_wheel_rvf):
         import inspect
@@ -94,6 +98,7 @@ try:
     if _missing:
         raise ImportError(f"installed head_tail_analyzer is too old, missing: {_missing}")
     rvf = _wheel_rvf
+    HeadTailAnalyzer = _WheelHTA
     WHEEL_INFO = {"source": "wheel", "version": getattr(_hta, "__version__", "?"), "file": rvf.__file__}
     try:
         wheel_file = Path(rvf.__file__).resolve()
@@ -191,17 +196,18 @@ def clear_yolo_cache() -> None:
     release_gpu_memory(clear_cache=True)
 
 #################### 4. Model lifecycle delegated to the wheel ####################
-def _load_entry(path: str, device: str = "cpu"):
-    """Get the wheel-owned model entry and reload it when the weights file changes."""
-    if rvf is None or _MODEL_MANAGER is None:
-        raise RuntimeError(f"head_tail_analyzer wheel is unavailable: {_WHEEL_ERROR}")
-    path = str(Path(path).resolve())
-    mtime = os.path.getmtime(path)
-    if path in _MODEL_MTIMES and _MODEL_MTIMES[path] != mtime:
-        rvf.unload_model(path, manager=_MODEL_MANAGER)
-    entry = rvf.load_model(path, device=device, manager=_MODEL_MANAGER)
-    _MODEL_MTIMES[path] = mtime
-    return entry
+def _invalidate_if_weights_changed(path: Optional[str]) -> Optional[float]:
+    """If a weights file changed on disk since last load, unload it from _MODEL_MANAGER."""
+    if not path or rvf is None or _MODEL_MANAGER is None:
+        return None
+    resolved = str(Path(path).resolve())
+    if not os.path.exists(resolved):
+        return None
+    mtime = os.path.getmtime(resolved)
+    if resolved in _MODEL_MTIMES and _MODEL_MTIMES[resolved] != mtime:
+        rvf.unload_model(resolved, manager=_MODEL_MANAGER)
+    _MODEL_MTIMES[resolved] = mtime
+    return mtime
 
 
 #################### 3. Session Lifecycle Placeholder ####################
@@ -315,88 +321,54 @@ class FrameAnalysis:
 
 
 # Settings worth printing / diffing against the CLI when two runs disagree.
-_SETTINGS_TO_REPORT = (
-    "model_path", "device", "conf", "conf_head", "conf_tail", "class_conf", "iou", "scale", "imgsz", "tile",
-    "tile_overlap", "merge_iou", "merge_contain", "merge_gap", "cross_role_contain", "gray",
-    "stride", "min_frames", "min_frames_tail", "max_dist", "max_dist_tail", "max_missed",
-    "max_heads", "max_tails", "width_method", "width_from", "min_ratio", "mm_per_px",
-    "attach_gap", "max_disagree", "draw_masks", "draw_roi", "box_fill", "draw_scale",
-    "color_source", "color_gate", "tube_color", "output_polygons", "output_tubes",
-    "polygon_epsilon", "draw_tubes",
-    "tube_merge_any_class", "track_tubes", "tube_min_frames", "tube_hold", "tube_match_iou", "tube_match_grow",
-    "trace_px", "trace_wrapper_gap", "trace_min_area", "trace_center_weight", "trace_smooth",
-    "trace_depth_radius", "trace_path_step_px", "draw_trace", "draw_wrapper",
-    "half", "prefetch", "profile",
-    "camera_matrix", "calib_width", "calib_height", "dist_coeffs", "depth_scale",
-    "depth_min_mm", "depth_max_mm", "depth_smooth", "depth_video",
-)
+# Superseded by dict(vars(self.cfg)) in describe_settings(); kept commented for reference.
+# _SETTINGS_TO_REPORT = (
+#     "model_path", "device", "conf", "conf_head", "conf_tail", "class_conf", "iou", "scale", "imgsz", "tile",
+#     "tile_overlap", "merge_iou", "merge_contain", "merge_gap", "cross_role_contain", "gray",
+#     "stride", "min_frames", "min_frames_tail", "max_dist", "max_dist_tail", "max_missed",
+#     "max_heads", "max_tails", "width_method", "width_from", "min_ratio", "mm_per_px",
+#     "attach_gap", "max_disagree", "draw_masks", "draw_roi", "box_fill", "draw_scale",
+#     "color_source", "color_gate", "tube_color", "output_polygons", "output_tubes",
+#     "polygon_epsilon", "draw_tubes",
+#     "tube_merge_any_class", "track_tubes", "tube_min_frames", "tube_hold", "tube_match_iou", "tube_match_grow",
+#     "trace_px", "trace_wrapper_gap", "trace_min_area", "trace_center_weight", "trace_smooth",
+#     "trace_depth_radius", "trace_path_step_px", "draw_trace", "draw_wrapper",
+#     "half", "prefetch", "profile",
+#     "camera_matrix", "calib_width", "calib_height", "dist_coeffs", "depth_scale",
+#     "depth_min_mm", "depth_max_mm", "depth_smooth", "depth_video",
+# )
 
 
 # ---------------------------------------------------------------- the analyzer
-def _build_settings(config_path: Optional[str], model_path: str, device: str,
-                    draw_roi: bool, chosen: Dict[str, Any], extra: Dict[str, Any]):
-    """wheel DEFAULTS <- config.yaml <- explicit arguments (later wins).
-
-    This is the wheel's OWN loader (``rvf.load_stream_config``), not a copy of it, so a given
-    config.yaml yields the same settings here as in the CLI / HeadTailAnalyzer."""
+def _filter_wheel_overrides(config_path: Optional[str], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate config_path and filter unknown keys before passing overrides to HeadTailAnalyzer."""
     if not config_path or not os.path.exists(config_path):
         # Falling back to the wheel's built-in defaults would silently drop the ML team's tuned
         # thresholds (conf_tail, min_frames, scale ...) and change the results.
         raise FileNotFoundError(f"config.yaml not found: {config_path!r} (it holds the ML team's settings)")
 
-    overrides = {k: v for k, v in chosen.items() if v is not None}
     unknown = sorted(k for k in extra if k not in rvf.DEFAULTS)
     if unknown:
         logger.warning(f"TubeAnalyzer ignoring settings the wheel does not have: {unknown}")
-    overrides.update({k: v for k, v in extra.items() if k in rvf.DEFAULTS and v is not None})
-    overrides.update(model_path=model_path, device=device, draw_roi=draw_roi, print_frames=False)
-
-    cfg, _roi = rvf.load_stream_config(config_path, use_roi=False, **overrides)   # roi: see __init__
-    # The CLI overwrites a "latest frame" JSON file or history.jsonl when config.yaml names one.
-    # The backend delivers results through the API / session folders instead, so never let a CLI
-    # config make the server write these files into the code directory.
-    cfg.latest_json = None
-    cfg.history_jsonl = None
-    return cfg
+    return {k: v for k, v in extra.items() if k in rvf.DEFAULTS and v is not None}
 
 
 class TubeAnalyzer:
-    """One instance = one video / stream worth of tracker state. Not thread-safe."""
+    """Thin backend adapter around ``head_tail_analyzer.main.HeadTailAnalyzer``.
+    One instance = one video / stream worth of tracker state. Not thread-safe."""
 
     def __init__(
         self,
         model_path: Optional[str] = None,
         config_path: Optional[str] = None,
         device: str = "0",
-        conf: Optional[float] = None,
-        tile: Optional[int] = None,
-        tile_overlap: Optional[float] = None,
-        gray: Optional[bool] = None,
-        min_frames: Optional[int] = None,
-        min_frames_tail: Optional[int] = None,
-        max_dist: Optional[float] = None,
-        max_dist_tail: Optional[float] = None,
-        max_missed: Optional[int] = None,
-        scale: Optional[float] = None,
-        conf_head: Optional[float] = None,
-        conf_tail: Optional[float] = None,
-        width_method: Optional[str] = None,     # auto | tubing | mask | off
-        width_from: Optional[str] = None,       # tail | all  (which ends decide bigger_tube)
-        min_ratio: Optional[float] = None,      # width ratio needed to call one BIGGER
-        mm_per_px: Optional[float] = None,      # calibration -> width_mm
-        draw_scale: Optional[float] = None,
-        box_fill: Optional[float] = None,
-        draw_masks: Optional[bool] = None,
-        draw_unconfirmed: Optional[bool] = None,
         draw_overlay: bool = False,
         draw_roi: bool = False,
-        trace_px: Optional[float] = None,
-        show_cards: Optional[bool] = None,
         **extra: Any,
     ):
-        """Settings left as None use config.yaml or the wheel's DEFAULTS. ``extra`` may carry any
-        other wheel setting (iou, merge_iou, merge_contain, max_heads, attach_gap, ...); unknown keys are ignored."""
-        if rvf is None:
+        """Settings come from config.yaml or the wheel's DEFAULTS. ``extra`` may carry any
+        wheel setting override (conf, tile, iou, merge_iou, ...); unknown keys are ignored."""
+        if rvf is None or HeadTailAnalyzer is None:
             raise RuntimeError(
                 f"The head-tail-analyzer wheel could not be imported: {_WHEEL_ERROR}. "
                 "Install the wheel (pip install head_tail_analyzer_v-*.whl)."
@@ -411,41 +383,47 @@ class TubeAnalyzer:
             logger.warning(f"CUDA requested (device={target_device!r}) but not available; falling back to CPU")
             target_device = "cpu"
 
-        chosen = dict(conf=conf, tile=tile, tile_overlap=tile_overlap, gray=gray,
-                      min_frames=min_frames, min_frames_tail=min_frames_tail,
-                      max_dist=max_dist, max_dist_tail=max_dist_tail, max_missed=max_missed,
-                      scale=scale, conf_head=conf_head, conf_tail=conf_tail,
-                      width_method=width_method, width_from=width_from,
-                      min_ratio=min_ratio, mm_per_px=mm_per_px,
-                      draw_scale=draw_scale, box_fill=box_fill,
-                      draw_masks=draw_masks, draw_unconfirmed=draw_unconfirmed,
-                      trace_px=trace_px, show_cards=show_cards)
-        cfg_path = config_path or CONFIG_PATH
-        self.cfg = _build_settings(cfg_path, path, target_device, draw_roi, chosen, extra)
+        cfg_path = str(config_path or CONFIG_PATH)
+        overrides = _filter_wheel_overrides(cfg_path, extra)
+        overrides.update(model_path=str(path), device=target_device, draw_roi=draw_roi, print_frames=False)
+
+        # Delegate config loading, model load/unload, 2-model support (tube_model_path),
+        # StreamState, and per-frame inference directly to the wheel's HeadTailAnalyzer.
+        self._hta = HeadTailAnalyzer(
+            cfg_path,
+            manager=_MODEL_MANAGER,
+            preload=False,
+            use_roi=False,
+            **overrides,
+        )
+        # Never let a CLI config write JSON/JSONL files into the code directory.
+        self._hta.cfg.latest_json = None
+        self._hta.cfg.history_jsonl = None
         self._warn_if_config_has_roi(cfg_path)
 
         self.draw_overlay = draw_overlay
         self.draw_roi = draw_roi
 
-        self.model_path = str(path)
-        self.model_mtime = os.path.getmtime(path) if os.path.exists(path) else 0.0
+        self.model_path = str(Path(self._hta.cfg.model_path).resolve())
+        self.model_mtime = _invalidate_if_weights_changed(self.model_path) or 0.0
+        tube_cfg_path = getattr(self._hta.cfg, "tube_model_path", None)
+        self.tube_model_path: Optional[str] = str(Path(tube_cfg_path).resolve()) if tube_cfg_path else None
+        self.tube_model_mtime: float = _invalidate_if_weights_changed(self.tube_model_path) or 0.0
 
-        self.entry = _load_entry(path, target_device)       # the wheel's LoadedModel
+        try:
+            self._hta.load_model()
+        except rvf.AnalyzerError as e:
+            raise RuntimeError(str(e)) from None
+
+        self.entry = self._hta._ensure_model(allow_load=False)
         self.model = self.entry.model
         self.role_ids = self.entry.role_ids
         self.tubing_id: Optional[int] = self.entry.tubing_id
-        # The wheel's own decision (width_method auto -> tubing/mask, non-seg model -> off).
-        try:
-            self._masks_ok = bool(rvf.configure_for_model(self.cfg, self.entry))
-        except rvf.AnalyzerError as e:
-            raise RuntimeError(str(e)) from None
-        self._masks_ok = self._masks_ok and bool(self.cfg.draw_masks)   # same as HeadTailAnalyzer
+        self._masks_ok = self._hta._masks_ok
 
-        # Per-session ROI: start with full frame (no ROI). ROI is only
-        # applied when the user explicitly draws one via set_roi().
-        self.roi: Optional[np.ndarray] = None
+        # Per-session ROI starts as full frame until user draws one via set_roi().
+        self._hta.roi = None
         self._pending_roi: Optional[Tuple[Optional[np.ndarray], Optional[Tuple[int, int]]]] = None
-        self.state = rvf.StreamState()      # tracks, ids, peak counts, fps, frame_total, video_fps: ALL the wheel's
         self._last_analysis: Optional[FrameAnalysis] = None
         if self.cfg.width_method == "mask" and self.cfg.width_from == "all":
             logger.warning("width_from=all compares connector width with tube width; "
@@ -454,11 +432,50 @@ class TubeAnalyzer:
                     f"using={self.role_ids} device={self.cfg.device} tile={self.cfg.tile or 'off'}")
         logger.info("TubeAnalyzer settings: %s", json.dumps(self.describe_settings(), default=str, sort_keys=True))
 
+    @property
+    def cfg(self):
+        return self._hta.cfg
+
+    @property
+    def state(self):
+        return self._hta.state
+
+    @property
+    def roi(self) -> Optional[np.ndarray]:
+        return self._hta.roi
+
+    @roi.setter
+    def roi(self, value: Optional[np.ndarray]) -> None:
+        self._hta.roi = value
+
+    def load_model(self) -> "TubeAnalyzer":
+        """Load model(s) via HeadTailAnalyzer (reloading if weights changed on disk)."""
+        self.model_mtime = _invalidate_if_weights_changed(self.model_path) or self.model_mtime
+        if self.tube_model_path:
+            self.tube_model_mtime = _invalidate_if_weights_changed(self.tube_model_path) or self.tube_model_mtime
+        self._hta.load_model()
+        self.entry = self._hta._ensure_model(allow_load=False)
+        self.model = self.entry.model
+        return self
+
+    def unload_model(self) -> int:
+        """Unload model(s) from GPU/RAM via HeadTailAnalyzer."""
+        n = self._hta.unload_model()
+        for p in (self.model_path, self.tube_model_path):
+            if p:
+                _MODEL_MTIMES.pop(str(Path(p).resolve()), None)
+        return n
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._hta.is_loaded
+
     # ---------------------------------------------------------- introspection
     def describe_settings(self) -> Dict[str, Any]:
         """What this analyzer is really running with + which pipeline it uses. Compare with
         ``vars(HeadTailAnalyzer(config).cfg)`` from the CLI side when two runs disagree."""
-        d = {k: getattr(self.cfg, k, None) for k in _SETTINGS_TO_REPORT}
+        # d = {k: getattr(self.cfg, k, None) for k in _SETTINGS_TO_REPORT}
+        d = dict(vars(self.cfg))
         d["pipeline"] = dict(WHEEL_INFO)
         d["roi_active"] = self.roi is not None
         return d
@@ -490,13 +507,16 @@ class TubeAnalyzer:
 
     # ------------------------------------------------------------- lifecycle
     def has_weights_changed(self) -> bool:
-        """Check if the underlying .pt file has been modified on disk since this analyzer was loaded."""
-        if not self.model_path or not os.path.exists(self.model_path):
-            return False
-        try:
-            return os.path.getmtime(self.model_path) != self.model_mtime
-        except Exception:
-            return False
+        """Check if any underlying .pt file has been modified on disk since this analyzer was loaded."""
+        for p, loaded_mtime in ((self.model_path, self.model_mtime), (self.tube_model_path, self.tube_model_mtime)):
+            if not p or not os.path.exists(p):
+                continue
+            try:
+                if os.path.getmtime(p) != loaded_mtime:
+                    return True
+            except Exception:
+                continue
+        return False
 
     def set_calibration(self, mm_per_px: Optional[float]) -> None:
         """Set (or clear with None) millimetres-per-pixel. Takes effect on the next frame."""
@@ -508,12 +528,7 @@ class TubeAnalyzer:
 
     def set_trace_px(self, px: Optional[float]) -> Optional[float]:
         """Dynamically update wrapper trace pixel distance (e.g. from UI). None or <=0 disables tracing."""
-        parsed = _parse_trace_px(px)
-        if getattr(self.cfg, "trace_px", None) != parsed:
-            if hasattr(self.state, "trace_hist") and isinstance(self.state.trace_hist, dict):
-                self.state.trace_hist.clear()
-            self.cfg.trace_px = parsed
-        return self.cfg.trace_px
+        return self._hta.set_trace_px(_parse_trace_px(px))
 
     def set_camera_matrix(self, matrix: Any, calib_width: int, calib_height: int, dist_coeffs: Optional[Any] = None) -> None:
         """Dynamically update camera intrinsics (e.g. from OAK EEPROM) for the active resolution."""
@@ -534,7 +549,7 @@ class TubeAnalyzer:
         """Forget all tracks (call before a new video / stream).
         ROI is cleared back to None (full frame). The user must draw a new
         ROI for it to take effect again."""
-        self.state.reset()
+        self._hta.reset()
         self._last_analysis = None
         self.roi = None
         self._pending_roi = None
@@ -554,8 +569,11 @@ class TubeAnalyzer:
 
         logger.warning("CUDA inference failed (%s); reloading the detector on CPU and retrying this frame", error)
         _CUDA_KERNELS_USABLE = False
-        self.cfg.device = "cpu"
-        self.entry = _load_entry(self.cfg.model_path, "cpu")
+        self._hta.cfg.device = "cpu"
+        self._hta._configured_serial = None
+        self._hta.unload_model()
+        self._hta.load_model()
+        self.entry = self._hta._ensure_model(allow_load=False)
         self.model = self.entry.model
         if torch is not None:
             try:
@@ -602,9 +620,13 @@ class TubeAnalyzer:
                 t.in_roi_ever = False
 
         def _run():
-            return rvf.analyze_frame(
-                self.entry, frame, self.state, self.roi, self.cfg, frame_number,
-                annotate=annotate, masks=self._masks_ok, depth=depth, show_cards=show_cards,
+            if annotate:
+                return self._hta.process_frame_annotated(
+                    frame, frame_index=frame_number, depth=depth, show_cards=show_cards
+                )
+            return (
+                self._hta.process_frame(frame, frame_index=frame_number, depth=depth),
+                None,
             )
         try:
             result, vis = _run()

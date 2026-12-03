@@ -3,10 +3,10 @@
 set -euo pipefail
 
 BACKEND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -d "$BACKEND_DIR/../frontend" ]]; then
-  FRONTEND_DIR="$(cd "$BACKEND_DIR/../frontend" && pwd)"
-else
-  FRONTEND_DIR="$(cd "$BACKEND_DIR/../vision-ai-frontend" && pwd)"
+FRONTEND_DIR="$(cd "$BACKEND_DIR/../frontend" 2>/dev/null && pwd || true)"
+if [[ -z "$FRONTEND_DIR" || ! -f "$FRONTEND_DIR/package.json" ]]; then
+  echo "[ERROR] frontend directory with package.json not found beside backend."
+  exit 1
 fi
 
 if [[ ! -x "$BACKEND_DIR/.venv/bin/python" ]]; then
@@ -18,12 +18,13 @@ fi
 if ! "$BACKEND_DIR/.venv/bin/python" -c "import fastapi, uvicorn, cv2, torch, yaml" 2>/dev/null; then
   echo "Configuring backend environment (one-time silent setup)..."
   grep -v -i -E "^(torch|torchvision|ultralytics)" "$BACKEND_DIR/requirements.txt" | "$BACKEND_DIR/.venv/bin/python" -m pip install --quiet -r /dev/stdin
-  "$BACKEND_DIR/.venv/bin/python" -m pip install --quiet --no-deps "ultralytics>=8.3.0"
+  "$BACKEND_DIR/.venv/bin/python" -m pip install --quiet --no-deps "ultralytics>=8.3.0,<8.4.80"
 fi
 
-# Clean up any local CPU torch inside the venv that may shadow the host CUDA torch
-if "$BACKEND_DIR/.venv/bin/python" -c "import torch; assert not torch.cuda.is_available()" 2>/dev/null; then
-  echo "Detected CPU torch in .venv. Removing to uncover host CUDA PyTorch..."
+# Clean up any local CPU torch inside the venv only if host Python already provides CUDA PyTorch
+if python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null && \
+   "$BACKEND_DIR/.venv/bin/python" -c "import torch; assert not torch.cuda.is_available()" 2>/dev/null; then
+  echo "Detected CPU torch in .venv shadowing host CUDA PyTorch. Removing..."
   VENV_PYSITE=$("$BACKEND_DIR/.venv/bin/python" -c "import site; print(site.getsitepackages()[0])" 2>/dev/null || true)
   if [[ -n "$VENV_PYSITE" && -d "$VENV_PYSITE" ]]; then
     rm -rf "$VENV_PYSITE"/torch* "$VENV_PYSITE"/torchvision* 2>/dev/null || true

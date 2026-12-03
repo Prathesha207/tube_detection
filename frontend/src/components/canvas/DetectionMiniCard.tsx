@@ -129,12 +129,12 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
                         <div className="flex items-center gap-1 shrink-0">
                           <span
                             aria-hidden="true"
-                            className={`w-2.5 h-2.5 rounded-none border-[1.5px] shrink-0 ${isHead ? 'border-dashed' : 'border-solid'}`}
+                            className={`w-2.5 h-2.5 rounded-none border-[1.5px] shrink-0 ${isHead ? 'border-solid' : 'border-dashed'}`}
                             style={{
                               borderColor: palette.swatchBorder,
                               backgroundColor: palette.swatchBg,
                             }}
-                            title={isHead ? 'Dashed square box (HEAD)' : 'Solid square box (TAIL)'}
+                            title={isHead ? 'Solid square box (HEAD)' : 'Dashed square box (TAIL)'}
                           />
                           <span className="text-[10px] font-bold text-[var(--text-secondary)] font-mono">
                             ID:{d.displayId ?? d.id}
@@ -203,20 +203,16 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
                 {activeTubes.length > 0 && (
                   <div className="mt-0.5 pt-1 border-t border-[var(--border-color)]/60 flex items-center justify-between gap-2 px-1 text-[8.5px] font-mono text-[var(--text-secondary)]">
                     <span className="inline-flex items-center gap-1">
-                      <span className="w-2 h-2 border-[1.5px] border-dashed border-sky-500 inline-block" />
+                      <span className="w-2 h-2 border-[1.5px] border-solid border-sky-500 inline-block" />
                       Head
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <span className="w-2 h-2 border-[1.5px] border-solid border-cyan-500 inline-block" />
+                      <span className="w-2 h-2 border-[1.5px] border-dashed border-cyan-500 inline-block" />
                       Tail
                     </span>
                     <span className="inline-flex items-center gap-1">
                       <span className="w-2.5 h-0.5 inline-block rounded-full" style={{ backgroundColor: TRACE_STYLE.core }} />
                       Trace
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-2.5 h-0 border-t-[1.5px] border-dashed border-slate-400 inline-block" />
-                      After
                     </span>
                   </div>
                 )}

@@ -269,7 +269,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </button> */}
 
         {/* Clear Video button when video is loaded and stopped */}
-        {!isRoiActive && !isCameraSource && hasActiveVideo && !isRunning && onClearCustomVideo && (
+        {/* {!isRoiActive && !isCameraSource && hasActiveVideo && !isRunning && onClearCustomVideo && (
           <button
             onClick={onClearCustomVideo}
             title="Clear loaded video and upload a new one"
@@ -278,7 +278,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             <Trash2 className="w-3.5 h-3.5 text-rose-500" />
             <span className="hidden sm:inline">Clear Video</span>
           </button>
-        )}
+        )} */}
       </div>
     </div>
   );

@@ -1,4 +1,0 @@
-[console_scripts]
-hta = head_tail_analyzer.main:main
-run_video_frames = head_tail_analyzer.run_video_frames:main
-video_ends = head_tail_analyzer.video_ends:main

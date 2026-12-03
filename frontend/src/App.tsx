@@ -791,7 +791,7 @@ export default function App() {
       }
       if (e.code === 'Space') { e.preventDefault(); handleToggleRunningRef.current(); }
       else if (e.code === 'KeyI') {
-        if (isCameraSourceRef.current) {
+        if (isCameraSourceRef.current || isRunningRef.current) {
           setFeedMode(m => m === 'raw' ? 'inference' : 'raw');
         }
       }

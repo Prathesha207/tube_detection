@@ -51,7 +51,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onToggleHUD,
   backendStatus,
   isCameraSource,
-  isVideoSource: _isVideoSource,
+  isVideoSource,
   hasCameraRecording,
   anomalyStatus,
   isStreaming,
@@ -172,13 +172,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
       {/* Top-Right Corner: Action Controls */}
       <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 flex-nowrap justify-end shrink-0">
-        {/* Feed toggle pill: In stream mode shows [RAW | DEPTH]; in inference mode shows [RAW | DEPTH | INFERENCE] */}
-        {!isRoiActive && isCameraSource && (
+        {/* Feed toggle pill:
+            Camera: [RAW | DEPTH | BLEND] (+ INFERENCE while running)
+            Video:  [RAW | INFERENCE] while inference is running or results exist */}
+        {!isRoiActive && (isCameraSource || (isVideoSource && (isRunning || hasInferenceResult))) && (
           <div className="flex items-center h-7 sm:h-8 p-0.5 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border border-[var(--border-color)] shadow-xs shrink-0 select-none">
             <button
               type="button"
               onClick={() => onFeedModeChange('raw')}
-              title="Raw RGB stream from camera"
+              title={isCameraSource ? "Raw RGB stream from camera" : "Raw video frames without inference overlay"}
               className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'raw'
                 ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs scale-100'
                 : 'text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
@@ -186,30 +188,34 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             >
               RAW
             </button>
-            <button
-              type="button"
-              onClick={() => onFeedModeChange('depth')}
-              title="Live Stereo Depth stream (Turbo colormap)"
-              className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'depth'
-                ? 'bg-cyan-500 text-white shadow-xs scale-100 shadow-[0_0_8px_rgba(6,182,212,0.4)]'
-                : 'text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
-                }`}
-            >
-              DEPTH
-            </button>
-            <button
-              type="button"
-              onClick={() => onFeedModeChange('blend')}
-              title="Ghost Blend: 50% RGB + 50% Aligned Depth overlay to verify pixel sync"
-              className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'blend'
-                ? 'bg-purple-600 text-white shadow-xs scale-100 shadow-[0_0_8px_rgba(147,51,234,0.4)]'
-                : 'text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
-                }`}
-            >
-              BLEND
-            </button>
-            {/* INFERENCE button is strictly available only when AI inference is running */}
-            {isRunning && (
+            {isCameraSource && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onFeedModeChange('depth')}
+                  title="Live Stereo Depth stream (Turbo colormap)"
+                  className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'depth'
+                    ? 'bg-cyan-500 text-white shadow-xs scale-100 shadow-[0_0_8px_rgba(6,182,212,0.4)]'
+                    : 'text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
+                    }`}
+                >
+                  DEPTH
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onFeedModeChange('blend')}
+                  title="Ghost Blend: 50% RGB + 50% Aligned Depth overlay to verify pixel sync"
+                  className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'blend'
+                    ? 'bg-purple-600 text-white shadow-xs scale-100 shadow-[0_0_8px_rgba(147,51,234,0.4)]'
+                    : 'text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
+                    }`}
+                >
+                  BLEND
+                </button>
+              </>
+            )}
+            {/* INFERENCE button: active during inference (or when video results remain on canvas) */}
+            {(isRunning || (isVideoSource && hasInferenceResult)) && (
               <button
                 type="button"
                 onClick={() => onFeedModeChange('inference')}

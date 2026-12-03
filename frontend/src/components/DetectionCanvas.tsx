@@ -468,9 +468,16 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         // Transitioned from stopped -> running: default to 'inference' view
         onFeedModeChange('inference');
       }
+    } else if (isVideoSource) {
+      if (feedMode === 'depth' || feedMode === 'blend') {
+        onFeedModeChange(isRunning ? 'inference' : 'raw');
+      } else if (!prevIsRunningRef.current && isRunning) {
+        // Transitioned from stopped -> running: default to 'inference' view
+        onFeedModeChange('inference');
+      }
     }
     prevIsRunningRef.current = isRunning;
-  }, [isRunning, isCameraSource, feedMode, isRoiActive, onFeedModeChange]);
+  }, [isRunning, isCameraSource, isVideoSource, feedMode, isRoiActive, onFeedModeChange]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (hasMoved) return; // Do not trigger click/deselection if user was dragging to pan

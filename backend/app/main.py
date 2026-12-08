@@ -1,26 +1,22 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
-from fastapi.exceptions import ResponseValidationError, RequestValidationError
+from fastapi.exceptions import ResponseValidationError
+import json
 import os
 import sys
 import uuid
-import subprocess
 from pathlib import Path
 
 # PyInstaller bundles native PyTorch libraries from one canonical torch/lib location.
 # Do not put fake entries into sys.modules: it is unsafe and can break torch distributed imports.
 
 from app.api.router import router
-from app.core.database import Base, engine
-from app.utils.exceptions import AppException
 
 from app.models.camera_model import Camera
 from app.models.recording_model import Recording
-from app.utils.resource_path import resource_path
 import time
-from app.core.logger import setup_logger
+from app.core.logger import setup_logger, current_request_id
 from app.services.realtime_log_service import realtime_log_service
 
 logger = setup_logger("vision-ai")
@@ -207,24 +203,6 @@ app = FastAPI(
 # ---------------------------------------------------
 #  GLOBAL EXCEPTION HANDLERS
 # ---------------------------------------------------
-@app.exception_handler(AppException)
-async def app_exception_handler(request: Request, exc: AppException):
-    req_id = getattr(request.state, "request_id", "req_unknown")
-    logger.warning(
-        f"[APP EXCEPTION] [{req_id}] {request.method} {request.url.path} -> {exc.status_code}: {exc.message}"
-    )
-    realtime_log_service.add_log(
-        "system",
-        "WARN",
-        f"{request.method} {request.url.path} -> {exc.message}",
-        "warning"
-    )
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"status": False, "message": exc.message, "data": None, "request_id": req_id}
-    )
-
-
 @app.exception_handler(ResponseValidationError)
 async def response_validation_exception_handler(request: Request, exc: ResponseValidationError):
     req_id = getattr(request.state, "request_id", "req_unknown")
@@ -268,16 +246,13 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-import json
 from starlette.responses import Response, StreamingResponse
-from app.core.logger import setup_logger, current_request_id
 
 # Paths whose responses must NOT be buffered/read (streaming / binary / websocket-adjacent)
 STREAMING_PATH_PREFIXES = (
     "/oak/stream",
     "/video/stream",
     "/oak/inference/ws",
-    "/oak/snapshot",
     "/video/last_frame",
 )
 
@@ -345,7 +320,7 @@ async def api_logging_middleware(request: Request, call_next):
                     logger.debug(
                         f"[API] {method} {path} -> 503 ({duration_ms}ms) | {detail}"
                     )
-                elif response.status_code == 503 and any(path.startswith(p) for p in ("/oak/stream", "/oak/inference/stream")):
+                elif response.status_code == 503 and path.startswith("/oak/stream"):
                     logger.warning(
                         f"[API WARN] {method} {path} -> 503 ({duration_ms}ms) | {detail}"
                     )
@@ -373,7 +348,6 @@ async def api_logging_middleware(request: Request, call_next):
             is_routine_poll = (
                 path in ("/health", "/oak/health")
                 or path.startswith("/video/status/")
-                or path.startswith("/oak/inference/status/")
             )
             if not is_routine_poll:
                 logger.info(f"[API] {method} {path} -> {response.status_code} ({duration_ms}ms)")
@@ -387,17 +361,6 @@ async def api_logging_middleware(request: Request, call_next):
 # ---------------------------------------------------
 #  CORS
 # ---------------------------------------------------
-origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://127.0.0.1",
-    "http://localhost",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "app://localhost",
-    "file://",
-]
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -409,24 +372,8 @@ app.add_middleware(
 
 
 # ---------------------------------------------------
-#  STATIC FILES (if storage directory exists)
+#  HEALTH CHECK
 # ---------------------------------------------------
-storage_dir = resource_path("storage")
-if os.path.exists(storage_dir):
-    app.mount(
-        "/storage",
-        StaticFiles(directory=storage_dir),
-        name="storage"
-    )
-
-# ---------------------------------------------------
-#  ROOT HEALTH CHECK
-# ---------------------------------------------------
-@app.get("/")
-def health_check():
-    return {"status": "ready", "app": "vision-monitor", "message": "Vision AI Backend Running", "data": None}
-
-
 @app.get("/health")
 async def get_health():
     """Health check endpoint for frontend readiness polling.
@@ -442,7 +389,6 @@ async def get_health():
 
 
 @app.post("/api/system/shutdown")
-@app.post("/shutdown")
 def shutdown_system():
     """Endpoint for graceful desktop exit requested by Electron."""
     import threading

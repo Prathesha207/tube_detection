@@ -2,10 +2,10 @@ from typing import Optional
 import logging
 import tempfile
 import asyncio
-from fastapi import APIRouter, UploadFile, File, BackgroundTasks, Request, Form, HTTPException, Query
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 
-from app.ml.video_inference_service import video_inference_service, ml_inference_service
+from app.ml.video_inference_service import video_inference_service
 from app.services.realtime_log_service import realtime_log_service
 
 logger = logging.getLogger("video-router")
@@ -16,7 +16,6 @@ import json
 import time
 import threading
 import subprocess
-import imageio_ffmpeg
 
 def _get_registry_path() -> str:
     try:
@@ -78,13 +77,12 @@ async def upload_video(
         video_name = file.filename if file else (os.path.basename(file_path) if file_path else "video.mp4")
         is_camera_rec = is_camera_recording or bool(video_name and video_name.startswith("recorded_camera"))
         if is_camera_rec:
-            from app.ml import app_state
-            if app_state.get_active_inference_kind() == "camera":
-                try:
-                    from app.services.oak_camera_service import oak_camera_service
+            try:
+                from app.services.oak_camera_service import oak_camera_service
+                if oak_camera_service._inference_thread and oak_camera_service._inference_thread.is_alive():
                     await asyncio.to_thread(oak_camera_service.stop_inference)
-                except Exception as e:
-                    logger.warning(f"Failed to auto-stop camera inference on recording upload: {e}")
+            except Exception as e:
+                logger.warning(f"Failed to auto-stop camera inference on recording upload: {e}")
 
         # Determine target framerate from parameter or filename
         target_fps = fps
@@ -99,10 +97,8 @@ async def upload_video(
         if not target_fps or target_fps <= 0:
             target_fps = 30
 
-        # NEW: create_session() now raises RuntimeError while a training job
-        # owns the GPU -- surface that as 409 instead of letting it 500.
         try:
-            session_id = ml_inference_service.create_session(original_filename=video_name)
+            session_id = video_inference_service.create_session(original_filename=video_name)
         except RuntimeError as e:
             return JSONResponse(status_code=409, content={"message": str(e)})
 
@@ -234,7 +230,7 @@ async def upload_video(
                     logger.warning(f"ffmpeg execution failed; using raw upload: {e}")
 
         # Save path in session state so it's ready to start when user commands
-        session = ml_inference_service.sessions.get(session_id)
+        session = video_inference_service.sessions.get(session_id)
         if session:
             session["session_dir"] = session_dir
             session["inference_video_path"] = effective_inference_path
@@ -280,30 +276,11 @@ async def upload_video(
         realtime_log_service.add_log("video", "CRASH", f"Video upload failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to process video upload: {e}")
 
-from fastapi.responses import FileResponse
-
-@router.get("/raw/{session_id}")
-async def get_raw_video(session_id: str):
-    try:
-        session = await _ensure_session_exists(session_id)
-        if not session:
-            return JSONResponse(status_code=404, content={"message": "Session not found."})
-        video_save_path = session.get("browser_video_path") or session.get("inference_video_path")
-        if not video_save_path or not os.path.exists(video_save_path):
-            return JSONResponse(status_code=404, content={"message": "Raw video file not found."})
-        return FileResponse(video_save_path, media_type="video/mp4")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[API ERROR] GET /video/raw/{session_id}: {e}", exc_info=True)
-        realtime_log_service.add_log("video", "CRASH", f"Get raw video failed: {e}", "error")
-        raise HTTPException(status_code=500, detail=f"Failed to get raw video: {e}")
-
 async def _ensure_session_exists(session_id: str):
     if not session_id or str(session_id).strip() in ("", "undefined", "null"):
         return None
 
-    session = ml_inference_service.sessions.get(session_id)
+    session = video_inference_service.sessions.get(session_id)
     if session:
         return session
 
@@ -426,10 +403,10 @@ async def _ensure_session_exists(session_id: str):
             pass
 
         # Resurrect session directly in sessions dict without calling stop_all_sessions()
-        with ml_inference_service._sessions_lock:
-            session = ml_inference_service.sessions.get(session_id)
+        with video_inference_service._sessions_lock:
+            session = video_inference_service.sessions.get(session_id)
             if not session:
-                from app.ml.video_inference_service import new_stats, _get_config_trace_px
+                from app.ml.video_inference_service import new_stats, get_config_trace_px
                 session = {
                     "status": "ready",
                     "queue": asyncio.Queue(maxsize=2),
@@ -442,9 +419,9 @@ async def _ensure_session_exists(session_id: str):
                                        total_frames=0, progress=0.0),
                     "stop_event": threading.Event(),
                     "run_seq": 0,
-                    "trace_px": _get_config_trace_px(),
+                    "trace_px": get_config_trace_px(),
                 }
-                ml_inference_service.sessions[session_id] = session
+                video_inference_service.sessions[session_id] = session
         if session:
             session["session_dir"] = session_dir
             session["video_path"] = video_file
@@ -471,7 +448,6 @@ async def _ensure_session_exists(session_id: str):
 @router.post("/start/{session_id}")
 async def start_video_inference(
     session_id: str,
-    background_tasks: BackgroundTasks,
     trace_px: Optional[float] = Query(None),
 ):
     try:
@@ -480,29 +456,23 @@ async def start_video_inference(
             return JSONResponse(status_code=404, content={"message": "Session not found."})
         
         # Stop any previously active video session so the new run starts immediately without queueing behind it
-        await ml_inference_service.stop_other_sessions(exclude_session_id=session_id, timeout=3.0)
+        await video_inference_service.stop_other_sessions(exclude_session_id=session_id, timeout=3.0)
 
         # If an active background task is currently running on this session, await stopping it first
         if session.get("is_task_active", False):
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-            import time as _time
-            _deadline = _time.time() + 3.0
-            while session.get("is_task_active", False) and _time.time() < _deadline:
+            await video_inference_service.stop_session(session_id, timeout=3.0)
+            _deadline = time.time() + 3.0
+            while session.get("is_task_active", False) and time.time() < _deadline:
                 await asyncio.sleep(0.05)
 
         video_save_path = session.get("inference_video_path")
         if not video_save_path or not os.path.exists(video_save_path):
             return JSONResponse(status_code=400, content={"message": "Video file not found for session."})
         
-        # Always create a new run. A Stop request is asynchronous, so checking
-        # only `status != processing` used to let a quick Stop -> Start silently
-        # keep the old run alive. start_run invalidates that old task and clears
-        # its queued MJPEG frames before the new task begins.
-        run_seq = ml_inference_service.start_run(session_id, trace_px=trace_px)
+        run_seq = video_inference_service.start_run(session_id, trace_px=trace_px)
         
-        # Explicitly create the task and store it so stop_session can await its termination
         task = asyncio.create_task(
-            ml_inference_service.process_video_task(
+            video_inference_service.process_video_task(
                 session_id,
                 video_save_path,
                 session.get("original_filename"),
@@ -526,22 +496,22 @@ async def set_video_trace_px(session_id: str, trace_px: Optional[float] = Query(
         session = await _ensure_session_exists(session_id)
         if not session:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
-        val = ml_inference_service.set_session_trace_px(session_id, trace_px)
+        val = video_inference_service.set_session_trace_px(session_id, trace_px)
         return {"session_id": session_id, "trace_px": val}
     except Exception as e:
         logger.error(f"[API ERROR] POST /video/trace_px/{session_id}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to update trace distance: {e}")
 
 @router.get("/stream/{session_id}")
-async def stream_video(session_id: str, request: Request):
+async def stream_video(session_id: str):
     try:
         await _ensure_session_exists(session_id)
-        status = ml_inference_service.get_status(session_id)
+        status = video_inference_service.get_status(session_id)
         if not status:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
 
         return StreamingResponse(
-            ml_inference_service.get_stream_generator(session_id),
+            video_inference_service.get_stream_generator(session_id),
             media_type="multipart/x-mixed-replace; boundary=frame",
             headers={
                 "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -561,7 +531,7 @@ async def stream_video(session_id: str, request: Request):
 async def get_status(session_id: str):
     try:
         await _ensure_session_exists(session_id)
-        status = ml_inference_service.get_status(session_id)
+        status = video_inference_service.get_status(session_id)
         if not status:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
         return status
@@ -575,13 +545,11 @@ async def get_status(session_id: str):
 @router.post("/stop/{session_id}")
 async def stop_video(session_id: str):
     try:
-        session = ml_inference_service.sessions.get(session_id)
+        session = video_inference_service.sessions.get(session_id)
         if not session:
             return {"message": "Session already stopped or inactive.", "status": "stopped"}
         
-        # BUGFIX: bound the wait so a wedged task can't hang this request
-        # (see stop_session() docstring in video_inference_service.py).
-        await ml_inference_service.stop_session(session_id, timeout=3.0)
+        await video_inference_service.stop_session(session_id, timeout=3.0)
         return {"message": "Stop signal sent."}
     except HTTPException:
         raise
@@ -590,22 +558,10 @@ async def stop_video(session_id: str):
         realtime_log_service.add_log("video", "CRASH", f"Stop video inference failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to stop video inference: {e}")
 
-@router.post("/clear/{session_id}")
-async def clear_video_session(session_id: str):
-    try:
-        await ml_inference_service.clear_session(session_id, timeout=3.0)
-        return {"status": "cleared", "session_id": session_id}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[API ERROR] POST /video/clear/{session_id}: {e}", exc_info=True)
-        realtime_log_service.add_log("video", "CRASH", f"Clear video session failed: {e}", "error")
-        raise HTTPException(status_code=500, detail=f"Failed to clear video session: {e}")
-
 @router.post("/reset/{session_id}")
 async def reset_video_session(session_id: str):
     try:
-        await ml_inference_service.clear_session(session_id, timeout=3.0)
+        await video_inference_service.clear_session(session_id, timeout=3.0)
         return {"status": "reset", "session_id": session_id}
     except HTTPException:
         raise
@@ -728,7 +684,7 @@ class StartPathInferenceRequest(BaseModel):
     video_path: str
 
 @router.post("/inference/path")
-async def start_path_inference(data: StartPathInferenceRequest, background_tasks: BackgroundTasks):
+async def start_path_inference(data: StartPathInferenceRequest):
     try:
         video_path = os.path.abspath(data.video_path.strip('"').strip("'"))
         if not os.path.exists(video_path) or not os.path.isfile(video_path):
@@ -741,11 +697,11 @@ async def start_path_inference(data: StartPathInferenceRequest, background_tasks
 
         filename = os.path.basename(video_path)
         try:
-            session_id = ml_inference_service.create_session(original_filename=filename)
+            session_id = video_inference_service.create_session(original_filename=filename)
         except RuntimeError as e:
             return JSONResponse(status_code=409, content={"message": str(e)})
 
-        session = ml_inference_service.sessions.get(session_id)
+        session = video_inference_service.sessions.get(session_id)
         if session:
             try:
                 from app.core.app_paths import get_ml_output_dir
@@ -795,32 +751,3 @@ async def start_path_inference(data: StartPathInferenceRequest, background_tasks
         logger.error(f"[API ERROR] POST /video/inference/path: {e}", exc_info=True)
         realtime_log_service.add_log("video", "CRASH", f"Start path inference failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to start path inference: {e}")
-
-
-@router.get("/history/{session_id}")
-async def get_video_history(session_id: str):
-    try:
-        session = await _ensure_session_exists(session_id)
-        session_dir = session.get("session_dir") if session else None
-        if not session_dir:
-            try:
-                from app.core.app_paths import get_ml_output_dir
-                session_dir = os.path.join(str(get_ml_output_dir()), session_id)
-            except Exception:
-                session_dir = None
-
-        if session_dir:
-            hist_file = os.path.join(session_dir, "history.jsonl")
-            if os.path.exists(hist_file):
-                from fastapi.responses import FileResponse
-                return FileResponse(
-                    hist_file,
-                    media_type="application/x-ndjson",
-                    filename=f"{session_id}_history.jsonl",
-                )
-        raise HTTPException(status_code=404, detail="history.jsonl not found for this session")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[API ERROR] GET /video/history/{session_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get history: {e}")

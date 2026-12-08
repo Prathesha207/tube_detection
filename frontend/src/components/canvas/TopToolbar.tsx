@@ -1,14 +1,7 @@
 import React from 'react';
-import { CheckCircle2, Minimize2, Expand, Eye, EyeOff, Video, Disc, Clock, Loader2, Trash2, Tag, Hash, Target, Square } from 'lucide-react';
-import type { AnomalyStatus, LabelMode } from '../../types';
+import { Minimize2, Expand, Loader2, Target, Camera } from 'lucide-react';
+import type { AnomalyStatus } from '../../types';
 import { useInferenceStore } from '../../store/inferenceStore';
-
-const formatRecordingTime = (totalSeconds: number) => {
-  const mins = Math.floor(totalSeconds / 60);
-  const secs = totalSeconds % 60;
-  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-};
-
 
 interface TopToolbarProps {
   isRunning: boolean;
@@ -17,26 +10,15 @@ interface TopToolbarProps {
   onFeedModeChange: (mode: 'raw' | 'depth' | 'blend' | 'inference') => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
-  showHUD: boolean;
-  onToggleHUD: () => void;
   backendStatus?: string;
   isCameraSource: boolean;
   isVideoSource: boolean;
-  hasCameraRecording?: boolean;
   anomalyStatus: AnomalyStatus;
   isStreaming: boolean;
-  isFirstFrameLoaded: boolean;
   framesProcessed?: number;
-  onClearCustomVideo?: () => void;
-  labelMode?: LabelMode;
-  onLabelModeChange?: (mode: LabelMode) => void;
-  zoom?: number;
-  onZoomIn?: () => void;
-  onZoomOut?: () => void;
-  onResetZoom?: () => void;
-  onSetZoom?: (zoom: number) => void;
   isRoiActive?: boolean;
   onToggleRoi?: () => void;
+  onTakeSnapshot?: () => void;
 }
 
 
@@ -47,30 +29,21 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onFeedModeChange,
   isFullscreen,
   onToggleFullscreen,
-  showHUD,
-  onToggleHUD,
   backendStatus,
   isCameraSource,
   isVideoSource,
-  hasCameraRecording,
   anomalyStatus,
   isStreaming,
   framesProcessed = 0,
-  onClearCustomVideo,
-  labelMode,
-  onLabelModeChange,
-  zoom,
-  onZoomIn,
-  onZoomOut,
-  onResetZoom,
-  onSetZoom,
   isRoiActive = false,
   onToggleRoi,
+  onTakeSnapshot,
 }) => {
-  const latencyMs = useInferenceStore((state) => state.stats.latency_ms ?? state.stats.frame_time_ms);
+  const frameTimeMs = useInferenceStore((state) => state.stats.frame_time_ms ?? state.stats.latency_ms);
+  const modelFps = useInferenceStore((state) => state.stats.model_fps);
   const storeStatus = useInferenceStore((state) => state.stats.status);
   const effectiveStatus = backendStatus || storeStatus;
-  const isMediaActive = isRunning || hasActiveVideo || Boolean(hasCameraRecording) || (isCameraSource && isStreaming);
+  const isMediaActive = isRunning || hasActiveVideo || (isCameraSource && isStreaming);
   if (!isMediaActive) return null;
 
   const hasInferenceResult = framesProcessed > 0 || (anomalyStatus.headsCount ?? 0) > 0 || (anomalyStatus.tailsCount ?? 0) > 0;
@@ -91,7 +64,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
               ) : isRunning ? (
                 <div className="flex items-center gap-2 font-bold text-xs sm:text-sm">
-                  {(!latencyMs || Number(latencyMs) <= 0) ? (
+                  {(!frameTimeMs || Number(frameTimeMs) <= 0) ? (
                     <div className="flex items-center gap-1.5 text-sky-400 font-bold">
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                       <span>STARTING...</span>
@@ -102,9 +75,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                       <span>LIVE</span>
                     </div>
                   )}
-                  {latencyMs !== undefined && latencyMs !== null && Number(latencyMs) > 0 ? (
-                    <span className="inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded-lg text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 border border-emerald-500/35 shadow-xs">
-                      {Number(latencyMs).toFixed(1)} ms
+                  {frameTimeMs !== undefined && frameTimeMs !== null && Number(frameTimeMs) > 0 ? (
+                    <span
+                      className="inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded-lg text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 border border-emerald-500/35 shadow-xs"
+                      title={modelFps ? `Model FPS: ${Number(modelFps).toFixed(1)}` : undefined}
+                    >
+                      {Number(frameTimeMs).toFixed(1)} ms
                     </span>
                   ) : null}
                 </div>
@@ -125,50 +101,6 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           ) : null
         )}
       </div>
-
-      {/* Top-Center: Label Mode View Switcher (Boxes | Pins | Quadrant) using App Theme */}
-      {/* {!isRoiActive && (showInferenceStatus || hasActiveVideo) && (feedMode === 'inference' || feedMode === 'blend' || !isCameraSource || hasCameraRecording) && onLabelModeChange && (
-        <div className="pointer-events-auto absolute left-1/2 -translate-x-1/2 top-2 sm:top-3 flex items-center h-7 sm:h-8 p-0.5 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border border-[var(--border-color)] shadow-xs select-none z-30">
-          <button
-            type="button"
-            onClick={() => onLabelModeChange('hidden')}
-            title="Boxes Mode: pure bounding boxes with crosshairs and 0 text"
-            className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center gap-1 sm:gap-1.5 cursor-pointer transition-all ${(labelMode ?? 'hidden') === 'hidden'
-              ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs scale-100'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
-              }`}
-          >
-            <Square className="w-3 h-3" />
-            <span>Boxes</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onLabelModeChange('pins')}
-            title="Pins Mode: tiny numbered circle pins (#1, #2) with zero obstruction"
-            className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center gap-1 sm:gap-1.5 cursor-pointer transition-all ${(labelMode ?? 'hidden') === 'pins'
-              ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs scale-100'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
-              }`}
-          >
-            <Hash className="w-3 h-3" />
-            <span>Pins</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onLabelModeChange('compact')}
-            title="Quadrant Labels: labels point into North, South, East, West with zero overlap"
-            className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center gap-1 sm:gap-1.5 cursor-pointer transition-all ${(labelMode ?? 'hidden') === 'compact'
-              ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs scale-100'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)]'
-              }`}
-          >
-            <Tag className="w-3 h-3" />
-            <span>Quadrant</span>
-          </button>
-        </div>
-      )} */}
 
       {/* Top-Right Corner: Action Controls */}
       <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 flex-nowrap justify-end shrink-0">
@@ -246,6 +178,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </button>
         )}
 
+        {/* Frame Screenshot Button: Displayed when camera is streaming/running */}
+        {onTakeSnapshot && !isRoiActive && isCameraSource && (isStreaming || isRunning) && (
+          <button
+            type="button"
+            onClick={onTakeSnapshot}
+            aria-label="Take Frame Screenshot"
+            title="Capture Frame Screenshot (S)"
+            className="w-7 sm:w-8 h-7 sm:h-8 flex items-center justify-center rounded-xl bg-[var(--btn-secondary-bg)] backdrop-blur-md border border-[var(--btn-secondary-border)] text-[var(--text-primary)] hover:text-emerald-400 hover:bg-[var(--btn-secondary-hover)] hover:border-emerald-500/30 active:scale-95 shrink-0 shadow-xs cursor-pointer transition-all"
+          >
+            <Camera className="w-4 h-4 text-[var(--text-primary)] dark:text-white" />
+          </button>
+        )}
+
         {/* Fullscreen Button */}
         <button
           onClick={onToggleFullscreen}
@@ -259,32 +204,6 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             <Expand className="w-4 h-4 text-[var(--text-primary)] dark:text-white" />
           )}
         </button>
-
-        {/* Quick HUD Visibility Toggle */}
-        {/* <button
-          onClick={onToggleHUD}
-          aria-label={showHUD ? 'Hide HUD overlay' : 'Show HUD overlay'}
-          title={showHUD ? 'Hide HUD overlay' : 'Show HUD overlay'}
-          className="w-7 sm:w-8 h-7 sm:h-8 flex items-center justify-center rounded-xl bg-[var(--btn-secondary-bg)] backdrop-blur-md border border-[var(--btn-secondary-border)] text-[var(--text-primary)] hover:text-white hover:bg-[var(--btn-secondary-hover)] active:scale-95 shrink-0 shadow-xs cursor-pointer"
-        >
-          {showHUD ? (
-            <Eye className="w-4 h-4 text-[var(--text-primary)] dark:text-white" />
-          ) : (
-            <EyeOff className="w-4 h-4 text-[var(--text-muted)] dark:text-white/70" />
-          )}
-        </button> */}
-
-        {/* Clear Video button when video is loaded and stopped */}
-        {/* {!isRoiActive && !isCameraSource && hasActiveVideo && !isRunning && onClearCustomVideo && (
-          <button
-            onClick={onClearCustomVideo}
-            title="Clear loaded video and upload a new one"
-            className="h-7 sm:h-8 px-2 sm:px-2.5 flex items-center gap-1.5 rounded-xl bg-[var(--btn-secondary-bg)] hover:bg-rose-500/15 border border-[var(--border-color)] hover:border-rose-500/40 text-[var(--text-primary)] hover:text-rose-600 dark:hover:text-rose-400 font-bold text-[10px] sm:text-xs shadow-xs active:scale-95 cursor-pointer transition-all shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-            <span className="hidden sm:inline">Clear Video</span>
-          </button>
-        )} */}
       </div>
     </div>
   );

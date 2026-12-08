@@ -33,9 +33,4 @@ export const recordingService = {
     return res.data as StopRecordingResponse;
   },
 
-  async getStatus() {
-    const res = await api.get("/recording/status");
-    return res.data as { is_recording: boolean; active_count: number };
-  },
-
 }

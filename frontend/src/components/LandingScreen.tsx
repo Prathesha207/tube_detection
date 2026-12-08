@@ -14,7 +14,6 @@ import { getApiBaseUrl, probeBackendHealth } from '../lib/api';
 
 interface LandingScreenProps {
   onInitialize: () => void;
-  cameraConnected?: boolean | null;
 }
 
 const MAX_WAIT_MS = 60_000;
@@ -23,7 +22,6 @@ const SLOW_POLL_INTERVAL_MS = 1000;
 
 export const LandingScreen: React.FC<LandingScreenProps> = ({
   onInitialize,
-  cameraConnected,
 }) => {
   const [isHovered, setIsHovered] = useState(false);
   const [healthStatus, setHealthStatus] = useState<'connecting' | 'starting' | 'ready' | 'error'>('connecting');
@@ -197,30 +195,30 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
         {/* Product Tag */}
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--bg-card)] border border-[var(--border-color)] text-[var(--accent-pond)] text-xs font-bold tracking-wide shadow-2xs mb-4">
           <Sparkles className="w-3.5 h-3.5 text-[var(--accent-tube)]" />
-          <span>VisionMonitor &bull; v4.2 PRO</span>
+          <span>VisionMonitor &bull; v4.0.5</span>
         </div>
 
         {/* Title */}
         <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-[var(--text-primary)] leading-tight mb-3">
           Tube Detection &amp; <br />
-          <span className="text-[var(--accent-pond)]">Anomaly Monitoring</span>
+          <span className="text-[var(--accent-pond)]">Measurement Monitor</span>
         </h1>
 
         {/* Description */}
         <p className="text-sm sm:text-base text-[var(--text-secondary)] max-w-md mx-auto leading-relaxed mb-6 font-normal">
-          Real-time YOLOv8 computer vision tracking, automated tube population counting, and instant anomaly alerts.
+          Real-time YOLO11-seg head/tail detection, 3D depth sizing, and wrapper tracing for live OAK-D streams and video files.
         </p>
 
         {/* Feature Pills */}
         <div className="flex items-center justify-center gap-4 sm:gap-6 mb-6 text-xs text-[var(--text-secondary)] font-medium">
           <div className="flex items-center gap-1.5">
             <Cpu className="w-4 h-4 text-[var(--accent-pond)]" />
-            <span>YOLOv8 Real-Time</span>
+            <span>YOLO11-seg Dual-Model</span>
           </div>
           <span className="text-[var(--border-color)]">&bull;</span>
           <div className="flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-[var(--status-normal-text)]" />
-            <span>Anomaly Safeguards</span>
+            <span>3D Depth &amp; Trace</span>
           </div>
         </div>
 

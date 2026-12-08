@@ -18,8 +18,6 @@ interface HeaderProps {
   cameraConfig: CameraConfig;
   onOpenSettings: () => void;
   onOpenHelp: () => void;
-  fps?: number;
-  anomalyDetected?: boolean;
   onExitToLanding?: () => void;
 }
 

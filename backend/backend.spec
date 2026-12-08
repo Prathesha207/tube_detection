@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('/home/wsw/Desktop/prathesha/tube_detection/backend/app/ml/model', 'app/ml/model'), ('/home/wsw/Desktop/prathesha/tube_detection/backend/app/ml/config', 'app/ml/config'), ('/home/wsw/Desktop/prathesha/tube_detection/backend/alembic', 'alembic')]
 binaries = []
-hiddenimports = ['unittest', 'torch.distributed', 'torch.distributed.config', 'torch.distributed.device_mesh', 'torch', 'torch._C', 'head_tail_analyzer.run_video_frames']
+hiddenimports = ['unittest', 'torch.distributed', 'torch.distributed.config', 'torch.distributed.device_mesh', 'torch', 'torch._C', 'head_tail_analyzer.main']
 tmp_ret = collect_all('app')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('fastapi')

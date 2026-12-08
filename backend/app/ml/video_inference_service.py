@@ -13,7 +13,7 @@ How a run works
     frames, running the model, writing the annotated mp4 and JPEG-encoding never block
     the FastAPI event loop. Per frame the worker does:
 
-        rvf.open_video() -> cap.read() -> analyzer.infer(annotate=True)  <- the wheel's analyze_frame:
+        cv2.VideoCapture() -> cap.read() -> analyzer.infer(annotate=True)  <- the wheel's process_frame:
                                               detect, track, sizes, result, fps AND the drawn picture
                    -> annotated picture (drawn by the wheel for THIS frame) -> VideoWriter (annotated mp4)
                    -> result                      -> history.jsonl (the wheel's dict, one line per processed frame)
@@ -24,13 +24,12 @@ How a run works
     video_fps are the wheel's. Frame skipping is the wheel's ``stride`` setting from config.yaml.
 
     One video job runs at a time (single worker thread). The model is loaded when a job
-    starts and freed when it ends, so VRAM is empty whenever app_state says the GPU is free.
+    starts and freed when it ends so GPU VRAM is released cleanly.
 """
 
 import asyncio
 import base64
 import json
-import math
 import os
 import queue
 import tempfile
@@ -38,25 +37,16 @@ import threading
 import time
 import uuid
 import concurrent.futures
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import cv2
 
-try:
-    import torch
-except Exception:
-    torch = None
-from app.ml import app_state
 from app.core.logger import setup_logger
 from .tube_analyzer import (
-    CONFIG_PATH,
     MODEL_PATH,
     TubeAnalyzer,
-    default_device,
     new_stats,
     release_gpu_memory,
-    rvf,                      # the wheel's run_video_frames module (same one TubeAnalyzer uses)
     make_analyzer,
     get_shared_analyzer,
     set_shared_analyzer,
@@ -65,8 +55,6 @@ from .tube_analyzer import (
 )
 
 logger = setup_logger("tube-video-inference")
-
-_get_config_trace_px = get_config_trace_px
 
 _FINISHED_STATES = ("completed", "stopped", "error")
 _JPEG_QUALITY = 85
@@ -186,13 +174,6 @@ class VideoInferenceService:
         set_shared_analyzer(analyzer)
         return analyzer, False
 
-    def _get_or_create_analyzer(self) -> TubeAnalyzer:
-        """Return an analyzer for one-off frame processing (e.g. frame 0 preview on upload)."""
-        if self._shared_analyzer is not None:
-            return self._shared_analyzer
-        analyzer, _ = self._acquire_analyzer()
-        return analyzer
-
     # ------------------------------------------------------------- sessions
     def stop_all_sessions(self, exclude_session_id: Optional[str] = None):
         with self._sessions_lock:
@@ -240,11 +221,6 @@ class VideoInferenceService:
             self.delete_session(sid)
 
     def create_session(self, original_filename: Optional[str] = None, session_id: Optional[str] = None) -> str:
-        if app_state.get_mode() == "TRAINING":
-            raise RuntimeError("Training is in progress -- please wait for it to finish before starting inference")
-        if app_state.get_active_inference_kind() == "camera":
-            raise RuntimeError("Live camera inference is currently active -- please stop it before starting a video upload")
-
         self.cleanup_stale_sessions()
         if session_id and session_id in self.sessions:
             return session_id
@@ -264,7 +240,7 @@ class VideoInferenceService:
             "stop_event": threading.Event(),
             "run_seq": 0,
             "temp_file": None,
-            "trace_px": _get_config_trace_px(),
+            "trace_px": get_config_trace_px(),
         }
         with self._sessions_lock:
             self.sessions[session_id] = session
@@ -278,6 +254,8 @@ class VideoInferenceService:
             # Result and JPEG are committed together by the worker. Snapshot both under the
             # same lock so polling can never mix adjacent frames.
             res = dict(session["stats"])
+            if isinstance(res.get("frame"), int):
+                res.setdefault("frame_index", res["frame"])
             b64 = session.get("last_frame_b64")
             frame_bytes = session.get("last_frame_bytes")
         if b64:
@@ -353,11 +331,6 @@ class VideoInferenceService:
                 logger.warning(f"Could not remove temporary file {path}: {e}")
         session["temp_files_to_cleanup"] = []
 
-    def clear_session_files(self, session_id: str):
-        session = self.sessions.get(session_id)
-        if session:
-            self._remove_temp_files(session)
-
     # ----------------------------------------------------------------- runs
     def set_session_trace_px(self, session_id: str, trace_px: Optional[float]) -> Optional[float]:
         """Dynamically update wrapper trace pixel distance for a session and its active analyzer."""
@@ -378,7 +351,7 @@ class VideoInferenceService:
         if trace_px is not None:
             session["trace_px"] = _parse_trace_px(trace_px)
         elif session.get("trace_px") is None:
-            session["trace_px"] = _get_config_trace_px()
+            session["trace_px"] = get_config_trace_px()
         session["stop_event"].set()                       # ends the previous run's loop
         _put_latest(session["queue"], None)               # ends the previous run's stream
         session["queue"] = asyncio.Queue(maxsize=2)
@@ -447,14 +420,8 @@ class VideoInferenceService:
             except RuntimeError:
                 pass                                      # event loop already closed
 
-        if app_state.get_mode() == "TRAINING":
-            set_status("error", ["Training is in progress -- try again after it finishes"])
-            return
         if stop_event.is_set():
             set_status("stopped")
-            return
-        if not app_state.try_enter_inference("video"):
-            set_status("error", ["GPU is currently in use by another inference session (camera or training) -- try again shortly"])
             return
 
         session["is_task_active"] = True
@@ -479,12 +446,14 @@ class VideoInferenceService:
                 analyzer.set_trace_px(session.get("trace_px"))
             session["analyzer"] = analyzer
 
-            # Open the video exactly like the wheel's own CLI does (rvf.open_video), so frames are decoded
-            # the same way and fps / frame count come from the file, not from an assumption here.
-            cap, video_fps, total = rvf.open_video(video_path)
+            cap = cv2.VideoCapture(str(video_path))
+            if not cap.isOpened():
+                raise RuntimeError(f"Cannot open video: {video_path}")
+            raw_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            raw_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            video_fps, total = _probe_video_frames(video_path, video_fps, total)
+            video_fps, total = _probe_video_frames(video_path, raw_fps, raw_total if raw_total > 0 else None)
             stride = max(int(getattr(analyzer.cfg, "stride", 1) or 1), 1)   # config.yaml (ML team), not a guess from fps
             stats.update(total_frames=max(1, int(total or 0)), video_width=width, video_height=height)
             # Same two values HeadTailAnalyzer.process_video gives the wheel: it then reports
@@ -567,12 +536,11 @@ class VideoInferenceService:
                     )   # <- the ONE ML call
                 except Exception as frame_err:
                     raise RuntimeError(f"Inference failed on frame {frame_number}: {frame_err}") from frame_err
-                analysis = analyzer._last_analysis
                 processed += 1
 
                 # Saved video: the wheel's own drawing of THIS frame; never dropped (the queue blocks
                 # when the encoder is behind, so the video has every processed frame).
-                annotated = analysis.annotated if analysis is not None else None
+                annotated = analyzer.draw_annotations(frame) if writer is not None else None
                 if writer is not None and annotated is not None:
                     if writer_thread is not None and writer_thread.is_alive():
                         while not stop_event.is_set():
@@ -586,9 +554,9 @@ class VideoInferenceService:
 
                 # history.jsonl = the wheel's result dict, untouched, one line per processed frame
                 # (same content the CLI's --history writes), so two runs can be diffed line by line.
-                if history_f is not None and analysis is not None and analysis.result:
+                if history_f is not None and last_stats:
                     try:
-                        history_f.write(json.dumps(analysis.result, default=_json_default) + "\n")
+                        history_f.write(json.dumps(last_stats, default=_json_default) + "\n")
                     except Exception as h_write_err:
                         logger.warning(f"Session {session_id}: history write error on frame {frame_number}: {h_write_err}")
 
@@ -705,15 +673,13 @@ class VideoInferenceService:
             session["analyzer"] = None
             analyzer = last_stats = None                      # drop our references to the model
             if owns_analyzer:
-                release_gpu_memory()                          # VRAM back BEFORE the claim is released
-            app_state.exit_inference("video")
+                release_gpu_memory()
             session["is_task_active"] = False
             if self._is_current_run(session_id, run_seq):
                 publish(None)                                 # ends this run's live stream
 
 
 video_inference_service = VideoInferenceService()
-ml_inference_service = video_inference_service
 
 
 def is_cuda_operational() -> bool:
@@ -736,8 +702,22 @@ def set_video_roi(session_id: Optional[str] = None, points: Any = None, frame_si
                 analyzer.set_roi(points, frame_size)
 
 
+def get_video_roi_state(session_id: str) -> Optional[Tuple[list, Optional[Tuple[int, int]], Optional[int], Optional[int]]]:
+    """Return (points, roi_frame_size, video_width, video_height) for an active session."""
+    with video_inference_service._sessions_lock:
+        vs = video_inference_service.sessions.get(session_id)
+        if not vs:
+            return None
+        stats = vs.get("stats") or {}
+        return (
+            list(vs.get("roi_points") or []),
+            vs.get("roi_frame_size"),
+            stats.get("video_width"),
+            stats.get("video_height"),
+        )
+
+
 def _set_shared_analyzer(analyzer):
-    """Optional: pre-loaded analyzer that video jobs reuse instead of loading one per job.
-    NOTE: it stays in VRAM permanently, which defeats the video/camera exclusion in app_state."""
+    """Register preloaded shared analyzer so video jobs reuse it without reloading."""
     video_inference_service._shared_analyzer = analyzer
     set_shared_analyzer(analyzer)

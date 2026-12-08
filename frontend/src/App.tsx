@@ -15,7 +15,7 @@ import { flushSync } from 'react-dom';
 import { AlertTriangle } from 'lucide-react';
 import { getApiBaseUrl } from './lib/api';
 import { cameraService } from './components/service/cameraService';
-import { resetBBoxCache, mapDetectionsToTubes } from './utils/mlDataMapper';
+import { mapDetectionsToTubes } from './utils/mlDataMapper';
 import { loadSessionState, saveSessionState, clearSessionState, clearVideoSessionState } from './utils/sessionPersistence';
 
 // Extracted hooks — each one owns a clean slice of state + effects
@@ -24,7 +24,6 @@ import { useToastAndLogs } from './hooks/useToastAndLogs';
 import { useCameraStatus } from './hooks/useCameraStatus';
 import { useVideoPipeline } from './hooks/useVideoPipeline';
 import { useInferenceLoop } from './hooks/useInferenceLoop';
-import { useAnomalyStatus } from './hooks/useAnomalyStatus';
 import { useRecording } from './components/hooks/useRecording';
 
 export default function App() {
@@ -127,27 +126,6 @@ export default function App() {
     });
   }, [sourceType, isRunning]);
 
-  // Snapshot cache to preserve complete run state across source toggling
-  interface SourceStateSnapshot {
-    tubes: import('./types').TubeEntity[];
-    stats: import('./store/inferenceStore').InferenceStats;
-    framesProcessed: number;
-    fps: number;
-    uptimeSeconds: number;
-    selectedTubeId: string | null;
-    videoDimensions: { width: number; height: number } | null;
-    lastCameraFrame?: string;
-    lastVideoFrame?: string;
-  }
-
-  const sourceStateCache = React.useRef<{
-    video: SourceStateSnapshot | null;
-    camera: SourceStateSnapshot | null;
-  }>({
-    video: null,
-    camera: null,
-  });
-
   // ─── 6. Derived Source States ──────────────────────────────────────
   const backendStats = useInferenceStore(useShallow(state => ({
     status: state.stats.status,
@@ -196,11 +174,10 @@ export default function App() {
 
   const hasActiveVideo = isVideoSource && Boolean(video.customVideoUrl || video.customVideoName);
 
-  // ─── 8. Camera Pipeline (startCameraPipeline / stopCameraPipeline) ─
+  // ─── 8. Camera Pipeline (startCameraPipeline) ──────────────────────
   const startCameraPipeline = async (): Promise<boolean> => {
     setTubes([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     setIsStarting(true);
 
     try {
@@ -249,18 +226,6 @@ export default function App() {
     }
   };
 
-  const stopCameraPipeline = async () => {
-    camera.setCameraStartingState('ready');
-    setIsRunning(false);
-    setTubes([]);
-    try {
-      await cameraService.stopStream();
-      camera.setIsStreaming(false);
-    } catch (err) {
-      console.warn('Stream stop call failed:', err);
-    }
-  };
-
   // ─── 9. Inference Loop (owns transport and sets states) ────────────
   const inference = useInferenceLoop({
     sourceType,
@@ -274,7 +239,6 @@ export default function App() {
     setCameraIsStreaming: camera.setIsStreaming,
     isRunning,
     setIsRunning,
-    isStarting,
     setIsStarting,
     fps,
     setFps,
@@ -332,7 +296,7 @@ export default function App() {
         .then(async (res) => {
           if (res.status === 404) {
             if (savedIsRunning) {
-              saveSessionState({} as any);
+              clearVideoSessionState();
               setIsRunning(false);
               addLog('Video session no longer exists on backend — inference stopped.', 'info');
             }
@@ -408,40 +372,64 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ─── 10. Anomaly Detection (computed exactly once per render) ──────
-  const anomalyFinal = useAnomalyStatus({
-    hasActiveStream,
-    isRunning,
-    isStarting,
-    isCameraSource,
-    framesProcessed,
-    backendStats,
-    addLog,
-    tubes,
-    isDeviceDetected: camera.isDeviceDetected,
-  });
+  // ─── 10. Anomaly Status & Mode Switching ───────────────────────────
+  const anomalyFinal = useMemo(() => {
+    const headsCount = typeof backendStats.heads_count === 'number'
+      ? backendStats.heads_count
+      : tubes.filter((t) => t.role === 'HEAD').length;
+    const tailsCount = typeof backendStats.tails_count === 'number'
+      ? backendStats.tails_count
+      : tubes.filter((t) => t.role === 'TAIL').length;
 
-  // ─── 10. Mode Switching ────────────────────────────────────────────
+    const statusLower = String(backendStats.status || '').toLowerCase();
+    let message = 'STANDBY';
+    let subMessage = isCameraSource
+      ? (camera.isDeviceDetected ? 'Camera ready to stream' : 'No OAK camera detected')
+      : 'Upload a video to start inference';
+    const isAnomaly = false;
+    let type: import('./types').AnomalyType = 'NONE';
+
+    if (isStarting || (isRunning && framesProcessed === 0)) {
+      message = 'WARMING';
+      subMessage = 'Loading model & warming up inference...';
+    } else if (isRunning) {
+      if (tubes.length === 0) {
+        type = 'NO_TUBING';
+        message = 'SCANNING';
+        subMessage = 'No tube ends currently detected';
+      } else {
+        message = 'ACTIVE';
+        subMessage = `Heads: ${headsCount} • Tails: ${tailsCount}`;
+      }
+    } else if (statusLower === 'completed') {
+      message = 'COMPLETED';
+      subMessage = 'Video inference complete';
+    } else if (statusLower === 'stopped') {
+      message = 'STOPPED';
+      subMessage = 'Inference stopped';
+    } else if (statusLower === 'paused') {
+      message = 'PAUSED';
+      subMessage = 'Inference paused';
+    }
+
+    return {
+      activeTubes: tubes,
+      anomalyStatus: {
+        isAnomaly,
+        type,
+        message,
+        subMessage,
+        headsCount,
+        tailsCount,
+      },
+    };
+  }, [backendStats.heads_count, backendStats.tails_count, backendStats.status, isCameraSource, camera.isDeviceDetected, isStarting, isRunning, framesProcessed, tubes]);
+
   const executeSwitchMode = async (targetType: StreamSourceType) => {
     const isCurrentCamera = sourceType === 'oak-camera' || sourceType === 'webcam';
     const isTargetCamera = targetType === 'oak-camera' || targetType === 'webcam';
-    const currentKey = isCurrentCamera ? 'camera' : 'video';
-    const targetKey = isTargetCamera ? 'camera' : 'video';
 
-    // 1. Snapshot current source state before switching away
-    sourceStateCache.current[currentKey] = {
-      tubes,
-      stats: useInferenceStore.getState().stats,
-      framesProcessed,
-      fps,
-      uptimeSeconds,
-      selectedTubeId,
-      videoDimensions: video.videoDimensions,
-      lastCameraFrame: isCurrentCamera ? lastCameraFrame : undefined,
-      lastVideoFrame: !isCurrentCamera ? lastVideoFrame : undefined,
-    };
-
-    // 2. Stop running stream/inference on previous source
+    // 1. Stop running stream/inference on previous source
     if (isCurrentCamera) {
       if (isRunning) { setIsRunning(false); cameraService.stopLiveInference().catch(() => { }); }
       if (camera.isStreaming) { cameraService.stopStream().catch(() => { }); camera.setIsStreaming(false); }
@@ -450,16 +438,14 @@ export default function App() {
       fetch(`${getApiBaseUrl()}/video/stop/${video.videoSessionId}`, { method: 'POST' }).catch(() => { });
     }
 
-    // 3. Switch source
+    // 2. Switch source
     setSourceType(targetType);
     setPendingSourceSwitch(null);
     setSelectedTubeId(null);
 
-    // 4. Force a clean slate for the target source (fixes bug where old galleries persist)
-    sourceStateCache.current[targetKey] = null;
+    // 3. Force a clean slate for the target source
     setTubes([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     setFramesProcessed(0);
     setFps(0);
     setUptimeSeconds(0);
@@ -511,7 +497,7 @@ export default function App() {
     anomalyFinal.activeTubes.forEach((d) => {
       const role = d.role || 'HEAD';
       roleCounts[role] = (roleCounts[role] || 0) + 1;
-      const key = d.species || d.class || role;
+      const key = d.class || role;
       speciesCounts[key] = (speciesCounts[key] || 0) + 1;
     });
     const latencyVal = backendStats?.latency_ms ?? backendStats?.frame_time_ms;
@@ -568,27 +554,16 @@ export default function App() {
   };
 
   // ─── 12. Misc Handlers ────────────────────────────────────────────
-  const handleRestart = async () => {
-    setSelectedTubeId(null);
-    addLog('Pipeline reset triggered. Reconnecting to camera stream...', 'info');
-    inference.setFramesProcessed(0);
-    inference.setUptimeSeconds(0);
-    if (sourceType === 'oak-camera' || sourceType === 'webcam') {
-      await startCameraPipeline();
-    } else {
-      setTimeout(() => addLog('Video stream reset • YOLOv8 model inference active', 'success'), 200);
-    }
-  };
-
   const handleTakeSnapshot = () => {
     const heroEl = document.getElementById('detection-hero-viewport');
     if (heroEl) {
       heroEl.classList.add('ring-4', 'ring-white');
       setTimeout(() => heroEl.classList.remove('ring-4', 'ring-white'), 300);
 
+      const liveMedia = heroEl.querySelector('[data-live-viewport-media="true"]') as HTMLImageElement | HTMLVideoElement | null;
       const img = heroEl.querySelector('img') as HTMLImageElement | null;
       const videoEl = heroEl.querySelector('video') as HTMLVideoElement | null;
-      const source = img || videoEl;
+      const source = liveMedia || img || videoEl;
       if (source) {
         try {
           const offscreen = document.createElement('canvas');
@@ -599,33 +574,35 @@ export default function App() {
           const ctx = offscreen.getContext('2d');
           if (ctx) {
             ctx.drawImage(source, 0, 0, width, height);
+            const filename = `snapshot_${Date.now()}_frame_${inference.framesProcessed}.jpg`;
             const a = document.createElement('a');
-            a.download = `snapshot_${Date.now()}_frame_${inference.framesProcessed}.jpg`;
+            a.download = filename;
             a.href = offscreen.toDataURL('image/jpeg', 0.95);
             a.click();
-            addLog(`Snapshot downloaded: snapshot_${Date.now()}_frame_${inference.framesProcessed}.jpg`, 'success');
+            showToast('success', 'Frame screenshot saved');
+            addLog(`Snapshot downloaded: ${filename}`, 'success');
             return;
           }
         } catch (e) {
-          console.warn('Snapshot canvas export fallback:', e);
+          console.warn('Snapshot canvas export failed:', e);
+          showToast('error', 'Could not capture frame screenshot');
+          return;
         }
       }
     }
-    addLog(`Snapshot captured at ${new Date().toLocaleTimeString()} (Frame #${inference.framesProcessed})`, 'success');
+    showToast('info', 'No active frame available to capture');
   };
 
   const uploadTriggerRef = React.useRef<(() => void) | null>(null);
 
   const handleClearCustomVideo = () => {
     const sid = video.videoSessionId;
-    sourceStateCache.current.video = null;
     setSelectedTubeId(null);
     setLastVideoFrame(undefined);
     setIsRunning(false);
     setIsStarting(false);
     setTubes([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     inference.setFramesProcessed(0);
     inference.setFps(0);
     inference.setUptimeSeconds(0);
@@ -636,38 +613,15 @@ export default function App() {
     addLog('Video cleared • Ready for a new inference.', 'info');
   };
 
-  const handleResetCamera = async () => {
-    setSelectedTubeId(null);
-    setIsRunning(false);
-    setTubes([]);
-    useInferenceStore.getState().resetStats();
-    resetBBoxCache();
-    inference.setFramesProcessed(0);
-    inference.setFps(0);
-    inference.setUptimeSeconds(0);
-    sourceStateCache.current.camera = null;
-    setLastCameraFrame(undefined);
-    camera.setCameraStartingState('ready');
-
-    try {
-      await cameraService.stopLiveInference();
-    } catch { }
-
-    showToast('info', 'Detection cards and details reset');
-    addLog('Camera reset • Detection cards, counts, and metrics cleared.', 'info');
-  };
-
   const handleStopStream = async () => {
     setIsRunning(false);
     setSelectedTubeId(null);
     setTubes([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     inference.setFramesProcessed(0);
     inference.setFps(0);
     inference.setUptimeSeconds(0);
     setLastCameraFrame(undefined);
-    sourceStateCache.current.camera = null;
     camera.setCameraStartingState('ready');
     camera.setIsStreaming(false);
 
@@ -680,10 +634,6 @@ export default function App() {
 
     showToast('info', 'Camera stream stopped • Cleared for fresh stream');
     addLog('Camera stream stopped • Canvas, overlays, and drawer cleared for fresh stream.', 'info');
-  };
-
-  const handleResetVideo = async () => {
-    handleClearCustomVideo();
   };
 
   // Wrap toggle/stop/resume to pass startVideoInference
@@ -719,17 +669,12 @@ export default function App() {
     setLastCameraFrame(undefined);
     setLastVideoFrame(undefined);
 
-    // Clear source state cache so no stale data lingers
-    sourceStateCache.current.video = null;
-    sourceStateCache.current.camera = null;
-
     // Reset metrics & stats instantly
     setFramesProcessed(0);
     setFps(0);
     setUptimeSeconds(0);
     setTubes([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
 
     // Stop camera stream & live inference if camera source
     if (isCameraSource) {
@@ -869,7 +814,7 @@ export default function App() {
         className={`w-full min-w-full min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)] ${theme === 'pond-dark' ? 'theme-pond-dark dark' : theme === 'nature' ? 'theme-nature dark' : 'theme-pond-light'
           }`}
       >
-        <LandingScreen cameraConnected={camera.cameraConnected} onInitialize={handleInitializeSystem} />
+        <LandingScreen onInitialize={handleInitializeSystem} />
       </div>
     );
   }
@@ -887,8 +832,6 @@ export default function App() {
         cameraConfig={camera.effectiveCameraConfig}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
-        fps={fps}
-        anomalyDetected={anomalyFinal.anomalyStatus.isAnomaly}
         onExitToLanding={() => { clearSessionState(); setSystemInitialized(false); }}
       />
 
@@ -910,10 +853,6 @@ export default function App() {
           onStartStream={camera.startCameraStream}
           onStopStream={handleStopStream}
           isCameraConnected={camera.effectiveCameraConfig.connected}
-          onOpenSettings={() => setSettingsOpen(true)}
-          customVideoName={video.customVideoName}
-          onCustomVideoUploaded={video.handleVideoUploaded}
-          customVideoUrl={video.customVideoUrl}
           videoSessionId={video.videoSessionId}
           hasActiveVideo={Boolean(video.customVideoUrl || video.customVideoName)}
           onClearCustomVideo={handleClearCustomVideo}
@@ -930,11 +869,9 @@ export default function App() {
               isRunning={isRunning}
               isStarting={isStarting}
               onToggleRunning={handleToggleRunning}
-              onStopInference={handleStopInference}
               onResumeInference={handleResumeInference}
               isStreaming={camera.isStreaming}
               onRequestSwitchMode={handleRequestSwitchMode}
-              fps={fps}
               sourceType={sourceType}
               customVideoUrl={video.customVideoUrl}
               videoSessionId={video.videoSessionId}
@@ -943,11 +880,9 @@ export default function App() {
               onCustomVideoUploaded={video.handleVideoUploaded}
               onClearCustomVideo={handleClearCustomVideo}
               cameraStartingState={camera.cameraStartingState}
-              onCameraDeviceChange={camera.setIsCameraDeviceActive}
               videoDimensions={video.videoDimensions}
               isCameraConnected={camera.effectiveCameraConfig.connected}
               isDeviceDetected={camera.isDeviceDetected}
-              initialUploadFile={video.initialUploadFile}
               isBackendConnected={isBackendConnected}
               onRegisterTriggerUpload={(fn) => { uploadTriggerRef.current = fn; }}
               lastCameraFrame={lastCameraFrame}
@@ -960,12 +895,8 @@ export default function App() {
               }}
               onStartStream={camera.startCameraStream}
               framesProcessed={inference.framesProcessed}
-              cameraTargetFps={camera.effectiveCameraConfig.targetFps || 30}
-              recordingFormat={camera.effectiveCameraConfig.recordingFormat || 'MP4'}
-              cameraConfig={camera.effectiveCameraConfig}
               cameraError={camera.cameraError}
-              recordedFile={recording.recordedFile}
-              clearRecording={recording.clearRecording}
+              onTakeSnapshot={handleTakeSnapshot}
             />
           </main>
 

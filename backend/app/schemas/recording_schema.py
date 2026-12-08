@@ -8,12 +8,6 @@ class StartRecordingRequest(BaseModel):
     recording_format: Optional[str] = None
 
 
-# ================= FRAME (optional / keep if needed) =================
-class FrameRequest(BaseModel):
-    session_id: str
-    frame: str
-
-
 # ================= STOP =================
 class StopRecordingRequest(BaseModel):
     session_id: str

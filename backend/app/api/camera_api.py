@@ -71,7 +71,6 @@ def disable_camera(camera_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/{camera_id}")
-@router.delete("/delete/{camera_id}")
 def delete_camera(camera_id: int, db: Session = Depends(get_db)):
     try:
         return camera_service.delete_camera(db, camera_id)

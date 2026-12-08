@@ -15,23 +15,6 @@ export interface RoiResponse {
 
 export const roiService = {
   /**
-   * Fetch current ROI points and frame dimensions from backend.
-   */
-  async getRoi(sessionId?: string, streamW?: number, streamH?: number): Promise<RoiResponse> {
-    try {
-      const params: Record<string, any> = {};
-      if (sessionId) params.session_id = sessionId;
-      if (streamW) params.stream_width = streamW;
-      if (streamH) params.stream_height = streamH;
-      const res = await api.get<RoiResponse>('/roi', { params });
-      return res.data || { points: [] };
-    } catch (err) {
-      console.warn('[roiService] Failed to fetch ROI:', err);
-      return { points: [] };
-    }
-  },
-
-  /**
    * Persist ROI points to backend and trigger atomic runtime hot-swap.
    */
   async saveRoi(

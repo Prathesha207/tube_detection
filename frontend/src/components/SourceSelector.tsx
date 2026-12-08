@@ -16,10 +16,6 @@ const formatTime = (totalSeconds: number = 0) => {
 interface SourceSelectorProps {
   sourceType: StreamSourceType;
   onSourceChange: (type: StreamSourceType) => void;
-  onOpenSettings?: () => void;
-  onCustomVideoUploaded?: (videoUrl: string, fileName: string, sessionId?: string) => void;
-  customVideoName?: string;
-  customVideoUrl?: string;
   videoSessionId?: string | null;
   hasActiveVideo?: boolean;
   onClearCustomVideo?: () => void;
@@ -44,9 +40,6 @@ interface SourceSelectorProps {
 export const SourceSelector: React.FC<SourceSelectorProps> = ({
   sourceType,
   onSourceChange,
-  onOpenSettings: _onOpenSettings,
-  customVideoName,
-  customVideoUrl,
   videoSessionId,
   hasActiveVideo = false,
   onClearCustomVideo,
@@ -121,7 +114,6 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
 
   // Always show controls in video mode; in camera mode show if hardware is online
   const hasMediaToPlay = (isCameraMode && isCameraConnected) || isVideoMode;
-  const isBackendStream = Boolean(customVideoUrl && customVideoUrl.includes('/video/stream/'));
 
   return (
     <div className="w-full flex-shrink-0">

@@ -7,8 +7,6 @@ export function useRecording() {
   const [isRecording, setIsRecording] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
-  const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
-  const [recordedFile, setRecordedFile] = useState<File | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
   const durationIntervalRef = useRef<NodeJS.Timeout | null>(null);
@@ -88,22 +86,11 @@ export function useRecording() {
     }
   }, [isRecording]);
 
-  const clearRecording = useCallback(() => {
-    if (recordedVideoUrl) URL.revokeObjectURL(recordedVideoUrl);
-    setRecordedVideoUrl(null);
-    setRecordedFile(null);
-    setRecordingDuration(0);
-    sessionIdRef.current = null;
-  }, [recordedVideoUrl]);
-
   return {
     isRecording,
     isSaving,
-    recordedVideoUrl,
-    recordedFile,
     recordingDuration,
     startRecording,
     stopRecording,
-    clearRecording,
   };
 }

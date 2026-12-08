@@ -1,20 +1,15 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
 import { showToast } from '../lib/toast';
 
 export const useVideoUpload = (
   fileInputRef: React.RefObject<HTMLInputElement | null>,
-  onVideoUploaded?: (videoUrl: string, fileName: string, sessionId?: string, isCameraRecording?: boolean) => void | Promise<void>,
-  recordedFile?: File | null,
-  clearRecording?: () => void,
-  initialUploadFile?: File
+  onVideoUploaded?: (videoUrl: string, fileName: string, sessionId?: string, isCameraRecording?: boolean) => void | Promise<void>
 ) => {
   const [isDragOver, setIsDragOver] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [isSelectingVideo, setIsSelectingVideo] = useState(false);
-
-  const blobUrlRef = useRef<string | null>(null);
 
   const processUploadedFile = async (file: File, isRecorded: boolean = false) => {
     setUploadProgress(0);
@@ -95,29 +90,6 @@ export const useVideoUpload = (
 
     xhr.send(formData);
   };
-
-  useEffect(() => {
-    if (recordedFile) {
-      processUploadedFile(recordedFile, true);
-      if (clearRecording) {
-        clearRecording(); // Ensure it is consumed
-      }
-    }
-  }, [recordedFile]);
-
-  useEffect(() => {
-    if (initialUploadFile) {
-      processUploadedFile(initialUploadFile);
-    }
-  }, [initialUploadFile]);
-
-  useEffect(() => {
-    return () => {
-      if (blobUrlRef.current) {
-        URL.revokeObjectURL(blobUrlRef.current);
-      }
-    };
-  }, []);
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

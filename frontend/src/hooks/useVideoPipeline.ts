@@ -2,7 +2,6 @@ import { useState, useEffect, type MutableRefObject } from 'react';
 import type { StreamSourceType, LogEntry } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
-import { resetBBoxCache } from '../utils/mlDataMapper';
 import { loadSessionState, saveSessionState, clearVideoSessionState } from '../utils/sessionPersistence';
 
 export function useVideoPipeline({
@@ -41,7 +40,6 @@ export function useVideoPipeline({
   const [customVideoName, setCustomVideoName] = useState<string | undefined>(_session?.customVideoName);
   const [autoStartRecordedInference, setAutoStartRecordedInference] = useState(false);
   const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number } | null>(null);
-  const [initialUploadFile, setInitialUploadFile] = useState<File | undefined>();
 
   // Persist video session state on every change so Ctrl+R can reconnect
   useEffect(() => {
@@ -72,8 +70,6 @@ export function useVideoPipeline({
       addLog(`Warning: "${name}" contains baked-in annotations from a previous run.`, 'anomaly');
     }
 
-    // Always update local preview and customVideoUrl so the video frame shows immediately
-    const isStreamUrl = url.includes('/video/stream/');
     setLocalPreviewUrl(url);
     setCustomVideoUrl(url);
     setCustomVideoName(name);
@@ -88,7 +84,6 @@ export function useVideoPipeline({
     setFramesProcessed(0);
     setFps(0);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
 
     if (sessionId) {
       setVideoSessionId(sessionId);
@@ -101,7 +96,6 @@ export function useVideoPipeline({
 
   const handleClearVideo = () => {
     setAutoStartRecordedInference(false);
-    setInitialUploadFile(undefined);
     setCustomVideoUrl(undefined);
     setLocalPreviewUrl(undefined);
     setVideoSessionId(null);
@@ -117,17 +111,15 @@ export function useVideoPipeline({
     setFps(0);
     useInferenceStore.getState().setVideoLoading(false);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
   };
 
   const startVideoInference = async (customSessionId?: string) => { 
     setTubes([]); 
     useInferenceStore.getState().resetStats(); 
-    resetBBoxCache();
     let sid = customSessionId || videoSessionId;
     if (!sid && (customVideoUrl || localPreviewUrl)) {
       const urlToTest = customVideoUrl || localPreviewUrl || '';
-      const match = urlToTest.match(/\/video\/(?:stream|last_frame|raw)\/([a-zA-Z0-9_-]+)/);
+      const match = urlToTest.match(/\/video\/(?:stream|last_frame)\/([a-zA-Z0-9_-]+)/);
       if (match && match[1]) {
         sid = match[1];
         setVideoSessionId(sid);
@@ -141,7 +133,6 @@ export function useVideoPipeline({
     setFps(0);
     setTubes([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     setIsStarting(true);
     try {
       if (pendingBackendResetRef?.current) {
@@ -189,8 +180,6 @@ export function useVideoPipeline({
     setAutoStartRecordedInference,
     videoDimensions,
     setVideoDimensions,
-    initialUploadFile,
-    setInitialUploadFile,
     handleVideoUploaded,
     handleClearVideo,
     startVideoInference,

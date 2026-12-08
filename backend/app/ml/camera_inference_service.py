@@ -1,26 +1,21 @@
 """
 camera_inference_service.py
 ===========================
-Live, real-time per-frame inference (camera feeds, OAK streams, RTSP) for Tube tracing.
+Live, real-time per-frame inference (camera feeds, OAK streams, offline replay) for Tube tracing.
 
-One session_id = one TubeAnalyzer (its own YOLO model + tracker state) = one GPU claim
-in app_state ("camera"). Public entry points:
-
+Public entry points:
     analyze_camera_frame(frame, session_id)   -> (stats dict, display frame)
     get_camera_session_stats(session_id)      -> last stats dict, or None
-    close_camera_session(session_id)          -> free the model and release the GPU claim
+    close_camera_session(session_id)          -> reset / release session resources
     evict_idle_camera_sessions()              -> close sessions that stopped sending frames
-
-The old names (run_inference, get_session_status, clear_session, cleanup_stale_sessions,
-reset_session_for_next_video) are kept at the bottom as aliases.
 """
 
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from app.ml import app_state
 from app.core.logger import setup_logger
 from .tube_analyzer import (
     TubeAnalyzer,
@@ -71,14 +66,13 @@ def _set_camera_analyzer(analyzer: TubeAnalyzer) -> None:
 _prewarm_lock = threading.Lock()
 _model_prewarmed: bool = False
 
-_get_config_trace_px = get_config_trace_px
-_global_trace_px: Optional[float] = _get_config_trace_px()
+_global_trace_px: Optional[float] = get_config_trace_px()
 _trace_px_overridden: bool = False
 
 
 def get_effective_trace_px() -> Optional[float]:
     """Return the active camera trace_px (explicit override if set, else config.yaml/35.0)."""
-    return _global_trace_px if _trace_px_overridden else _get_config_trace_px()
+    return _global_trace_px if _trace_px_overridden else get_config_trace_px()
 
 
 def prewarm_camera_model() -> None:
@@ -119,9 +113,7 @@ def prewarm_camera_model() -> None:
 
 # ------------------------------------------------------------------ sessions
 def _start_idle_sweeper_once() -> None:
-    """Background thread that closes idle sessions. Without it, a browser tab that is simply
-    closed keeps the 'camera' GPU claim (and the model in VRAM) until some other frame arrives,
-    which blocks video uploads and training in the meantime. Call with _sessions_lock held."""
+    """Background thread that evicts idle sessions."""
     global _idle_sweeper
     if _idle_sweeper is not None and _idle_sweeper.is_alive():
         return
@@ -150,12 +142,6 @@ def _get_or_create_camera_session(session_id: str, model_path: Optional[str] = N
             if existing.get("analyzer") is not None or existing.get("load_error") is not None:
                 return existing
 
-        if not app_state.try_enter_inference("camera"):
-            if app_state.get_mode() == "TRAINING":
-                raise RuntimeError("Training is in progress -- camera inference cannot start")
-            active_kind = app_state.get_active_inference_kind()
-            raise RuntimeError(f"GPU is currently in use by {active_kind or 'another process'} -- try again shortly")
-
         # Fast path: Ensure preloaded shared analyzer is ready
         global _shared_camera_analyzer, _model_prewarmed
         if _shared_camera_analyzer is None:
@@ -172,7 +158,7 @@ def _get_or_create_camera_session(session_id: str, model_path: Optional[str] = N
                 _model_prewarmed = True
 
         if _shared_camera_analyzer is None:
-            # Synchronously load the model immediately so the session starts in ~1.5s instead of hanging for 10-12s
+            # Synchronously load the model immediately so the session starts quickly
             logger.info("Shared analyzer not preloaded — loading TubeAnalyzer synchronously for instant camera start")
             try:
                 analyzer = make_analyzer(model_path=model_path or None)
@@ -182,8 +168,6 @@ def _get_or_create_camera_session(session_id: str, model_path: Optional[str] = N
                 _model_ready_event.set()
             except Exception as load_err:
                 logger.error(f"Failed to load camera analyzer synchronously: {load_err}", exc_info=True)
-                if app_state.get_active_inference_kind() == "camera":
-                    app_state.exit_inference("camera")
                 raise RuntimeError(f"Failed to initialize AI model for camera: {load_err}")
 
         if _shared_camera_analyzer is not None:
@@ -218,10 +202,8 @@ def _get_or_create_camera_session(session_id: str, model_path: Optional[str] = N
             "analyzer": _shared_camera_analyzer,
             "frames_processed": 0,
             "last_active": time.time(),
-            "inference_claimed": True,
             "inference_lock": threading.Lock(),
             "last_stats": new_stats(session_id=session_id, status="running"),
-            "last_annotated_frame": None,
             "roi_points": list(_global_roi_points),
             "roi_frame_size": _global_roi_frame_size,
             "trace_px": current_trace_px,
@@ -248,10 +230,6 @@ def close_camera_session(session_id: str) -> None:
         elif analyzer is _shared_camera_analyzer:
             analyzer.reset_tracking()
         session["analyzer"] = None
-        session["last_annotated_frame"] = None
-        if session.get("inference_claimed"):
-            app_state.exit_inference("camera")
-            session["inference_claimed"] = False
     logger.info(f"Released TubeAnalyzer resources for camera session {session_id}")
 
 
@@ -279,28 +257,11 @@ def analyze_camera_frame(
     session_id: str,
     depth_frame: Optional[Any] = None,
     model_path: Optional[str] = None,
-    video_name: Optional[str] = None,      # accepted for old callers, not used
     annotate: bool = False,
-    wait_for_model: bool = False,
     frame_seq: Optional[int] = None,
     **kwargs,
 ) -> Tuple[Dict[str, Any], Any]:
-    """Run the model on one camera frame (with optional aligned depth frame). Returns
-    ``(stats, display_frame)``; when ``annotate=True`` that image is the wheel's drawing.
-
-    ``fps`` is the wheel's own processing speed (``result["fps"]``, the number the CLI shows).
-    ``frame_time_ms`` / ``model_fps`` are measured around TubeAnalyzer.analyze_frame() only
-    (detect + track + ROI + result), excluding frame reading, waiting for the session lock,
-    warm-up and encoding.
-
-    ``depth_frame`` provides uint16 depth in mm aligned to CAM_A (RGB), enabling 3D positions
-    (xyz_m, z_m, z_mm) and true physical diameter (width_mm_depth) without needing a calibration ruler.
-
-    ``annotate=True`` makes the wheel draw masks, detections, wrapper and traces inside the same
-    call and returns that exact image with its result. This keeps the live preview aligned."""
-    if app_state.get_mode() == "TRAINING":
-        return _error_stats(session_id, "Training is in progress -- camera inference paused", status="paused"), frame
-
+    """Run the model on one camera frame (with optional aligned depth frame)."""
     if frame is None or getattr(frame, "size", 0) == 0:
         return _error_stats(session_id, "Empty frame"), frame
 
@@ -312,23 +273,11 @@ def analyze_camera_frame(
 
     session["last_active"] = time.time()
 
-    if wait_for_model:
-        while True:
-            with _sessions_lock:
-                s = _sessions.get(session_id)
-            if s is None or s.get("analyzer") != "LOADING":
-                break
-            time.sleep(0.1)
-
     # One frame at a time per session: the analyzer's tracker state is not thread-safe.
     with session["inference_lock"]:
         analyzer = session["analyzer"]
-        if analyzer == "LOADING":
-            stats = new_stats(session_id=session_id, status="LOADING_MODEL")
-            session["last_stats"] = stats
-            return stats, frame
-        if session.get("load_error") or analyzer == "ERROR":
-            return _error_stats(session_id, session.get("load_error") or "Model failed to load", session["frames_processed"]), frame
+        if session.get("load_error"):
+            return _error_stats(session_id, session["load_error"], session["frames_processed"]), frame
         if analyzer is None:        # session was closed while this frame waited for the lock
             return _error_stats(session_id, "Camera session was closed", session["frames_processed"]), frame
 
@@ -344,16 +293,13 @@ def analyze_camera_frame(
         try:
             stats = analyzer.infer(
                 frame, frame_number, annotate=annotate, depth=depth_frame, trace_px=trace_px
-            )      # <- the ONE ML call
+            )
             session["frames_processed"] += 1
         except Exception as e:
             logger.error(f"Error in TubeAnalyzer for session {session_id}: {e}", exc_info=True)
             return _error_stats(session_id, str(e), session["frames_processed"]), frame
 
-        display_frame = analyzer.get_clean_frame(frame)
-        if annotate:
-            display_frame = analyzer.draw_annotations(frame)   # the wheel's picture of THIS frame
-            session["last_annotated_frame"] = display_frame
+        display_frame = analyzer.draw_annotations(frame) if annotate else analyzer.get_clean_frame(frame)
 
     stats.update(
         status="processing",
@@ -401,20 +347,70 @@ def set_camera_roi(session_id: Optional[str] = None, points: Any = None, frame_s
                     analyzer.set_roi(points, frame_size)
 
 
+class _OfflineDepthReader:
+    """Sequential 16-bit depth reader for paired <name>_depth.mkv files."""
+
+    def __init__(self, depth_path: str):
+        import av
+        self._container = av.open(depth_path)
+        self._stream = self._container.streams.video[0]
+        self._iter = self._container.decode(self._stream)
+
+    def read(self):
+        try:
+            frame = next(self._iter)
+            return frame.to_ndarray(format="gray16le")
+        except StopIteration:
+            return None
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        try:
+            self._container.close()
+        except Exception:
+            pass
+
+
+def _find_depth_pair(video_path: str) -> Optional[str]:
+    p = Path(video_path)
+    stem = p.stem
+    candidates = [p.with_name(f"{stem}_depth.mkv")]
+    for suffix in ("_video", "_rgb"):
+        if stem.lower().endswith(suffix):
+            candidates.append(p.with_name(f"{stem[:-len(suffix)]}_depth.mkv"))
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 def open_offline_depth_reader(video_path: str):
     """Optional paired depth video reader (<name>_depth.mkv) for offline videos."""
     if not video_path:
         return None
     try:
-        from app.ml.tube_analyzer import rvf
-        if rvf is not None and hasattr(rvf, "depth3d"):
-            d3d = rvf.depth3d
-            depth_pair = d3d.find_depth_pair(video_path)
-            if depth_pair and Path(depth_pair).exists():
-                return d3d.DepthReader(depth_pair)
+        depth_pair = _find_depth_pair(video_path)
+        if depth_pair and os.path.exists(depth_pair):
+            return _OfflineDepthReader(depth_pair)
     except Exception as e:
         logger.debug(f"Could not open depth pair for {video_path}: {e}")
     return None
+
+
+def get_camera_roi_state(session_id: str) -> Optional[Tuple[list, Optional[Tuple[int, int]], Optional[int], Optional[int]]]:
+    """Return (points, roi_frame_size, video_width, video_height) for an active session."""
+    with _sessions_lock:
+        cs = _sessions.get(session_id)
+        if not cs:
+            return None
+        last = cs.get("last_stats") or {}
+        return (
+            list(cs.get("roi_points") or []),
+            cs.get("roi_frame_size"),
+            last.get("video_width"),
+            last.get("video_height"),
+        )
 
 
 def update_camera_calibration(camera_matrix: Any, calib_width: int, calib_height: int, dist_coeffs: Optional[Any] = None) -> None:
@@ -467,12 +463,5 @@ def set_camera_trace_px(session_id: Optional[str] = None, trace_px: Optional[flo
     if not updated_shared and _shared_camera_analyzer is not None and hasattr(_shared_camera_analyzer, "set_trace_px"):
         _shared_camera_analyzer.set_trace_px(parsed)
     return parsed
-
-
-# Backward compatibility aliases
-clear_session = close_camera_session
-get_session_status = get_camera_session_stats
-cleanup_stale_sessions = evict_idle_camera_sessions
-run_inference = analyze_camera_frame
 
 

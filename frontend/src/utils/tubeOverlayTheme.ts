@@ -92,16 +92,6 @@ export function polygonToRawPath(points: number[][] | null | undefined): string 
   return `${d} Z`;
 }
 
-/** Exact open polyline path directly from the ML trace vertices (no smoothing). */
-export function polylineToRawPath(points: [number, number][] | null | undefined): string {
-  if (!points || points.length < 2) return '';
-  let d = `M ${points[0][0]} ${points[0][1]}`;
-  for (let i = 1; i < points.length; i += 1) {
-    d += ` L ${points[i][0]} ${points[i][1]}`;
-  }
-  return d;
-}
-
 /** Smooth open polyline path (keeps the trace centerline smooth and continuous). */
 export function polylineToSmoothPath(points: [number, number][] | null | undefined): string {
   if (!points || points.length < 2) return '';
@@ -121,8 +111,6 @@ export function polylineToSmoothPath(points: [number, number][] | null | undefin
   d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
   return d;
 }
-
-export const polygonToSmoothPath = polygonToRawPath;
 
 export function getPolygonCentroid(points: number[][]): [number, number] | null {
   if (!points || points.length === 0) return null;
@@ -279,7 +267,6 @@ export function buildTubeOverlayGeometry(
   const segments: ClassifiedTubeSegment[] = [];
   tubeMasks.forEach((mask, maskIdx) => {
     const color = String(mask.tube_color || '').toLowerCase();
-    if (color !== 'blue' && color !== 'white') return;
     const polys =
       mask.polygons && mask.polygons.length > 0
         ? mask.polygons

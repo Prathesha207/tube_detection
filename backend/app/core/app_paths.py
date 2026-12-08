@@ -192,13 +192,6 @@ def get_recordings_output_dir() -> Path:
     return out
 
 
-def get_ml_session_config_dir() -> Path:
-    """Return a guaranteed WRITABLE directory for temporary camera and video YAML configs."""
-    cfg_dir = APP_DIR / "sessions"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    return cfg_dir
-
-
 def get_logs_dir() -> Path:
     """Return logs directory: project root 'logs' during development, APP_DIR 'logs' in production/frozen."""
     if getattr(sys, "frozen", False):

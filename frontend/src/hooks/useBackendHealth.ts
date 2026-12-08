@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react';
 import { getApiBaseUrl, probeBackendHealth } from '../lib/api';
 import { HEALTH_POLL_INTERVAL_MS } from '../utils/constants';
 
-export const INITIALIZED_STORAGE_KEY = 'vision_monitor_initialized';
 // Session key: survives Ctrl+R refresh but clears when the window/tab is actually closed
 const SESSION_INITIALIZED_KEY = 'vision_monitor_session_initialized';
 

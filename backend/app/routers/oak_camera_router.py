@@ -146,11 +146,8 @@ async def stop_stream():
 
 # ==================== MJPEG Stream ====================
 
-@router.get("/inference/stream/{session_id}")
-@router.get("/inference/stream/live")
-@router.get("/stream/live")
 @router.get("/stream")
-async def stream(request: Request, session_id: Optional[str] = None):
+async def stream(request: Request):
     """MJPEG HTTP stream — connect to this after stream/start or on canvas load.
     Subscribes a client frame queue, yields frames until client disconnects,
     then unsubscribes cleanly without interrupting other clients.
@@ -275,43 +272,6 @@ async def stream(request: Request, session_id: Optional[str] = None):
     )
 
 
-# ==================== Snapshot ====================
-
-@router.get("/snapshot")
-async def snapshot():
-    """Single JPEG frame — returns latest live frame or fallback to prevent UI errors."""
-    # 0. Instant cached JPEG check (no queue pop, zero latency, zero live stream frame stealing)
-    if oak_camera_service._latest_jpeg is not None:
-        return Response(content=oak_camera_service._latest_jpeg, media_type="image/jpeg")
-
-    # 1. Try from stream queue / buffer
-    frame = await oak_camera_service.get_stream_frame(timeout=0.5)
-    if frame is not None:
-        return Response(content=frame, media_type="image/jpeg")
-
-    # 2. Try latest BGR frame from converter (offloaded to thread executor)
-    bgr = oak_camera_service.get_bgr_frame()
-    if bgr is not None:
-        loop = asyncio.get_running_loop()
-        def _enc():
-            s, b = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            return b.tobytes() if s else None
-        buf = await loop.run_in_executor(None, _enc)
-        if buf is not None:
-            return Response(content=buf, media_type="image/jpeg")
-
-    # 3. If capture threads are alive, wait briefly for frame
-    if oak_camera_service._mjpeg_thread and oak_camera_service._mjpeg_thread.is_alive():
-        frame = await oak_camera_service.get_stream_frame(timeout=1.0)
-        if frame is not None:
-            return Response(content=frame, media_type="image/jpeg")
-
-    # 4. Fallback: 1280x720 dark frame to avoid 503 error triggering frontend disconnect
-    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
-    _, buf = cv2.imencode(".jpg", blank, [cv2.IMWRITE_JPEG_QUALITY, 50])
-    return Response(content=buf.tobytes(), media_type="image/jpeg")
-
-
 # ==================== Depth (stereo) ====================
 
 @router.get("/depth/stream")
@@ -401,96 +361,6 @@ async def blend_stream(request: Request):
     )
 
 
-@router.get("/blend/snapshot")
-async def blend_snapshot():
-    """One ghost-blend JPEG of the latest RGB+depth pair."""
-    if not oak_camera_service.depth_available():
-        return Response(content=b"Depth not available", status_code=503, media_type="text/plain")
-    item = await asyncio.to_thread(oak_camera_service.get_blend_jpeg)
-    if item is None:
-        raise HTTPException(status_code=503, detail="No synced RGB+depth pair yet")
-    return Response(content=item[1], media_type="image/jpeg",
-                    headers={"Cache-Control": "no-store", "X-Pair-Seq": str(item[0])})
-
-
-@router.get("/sync/status")
-def sync_status():
-    """Proof of sync for the pair currently going to the ML: sync mode, RGB-vs-depth timestamp gap
-    (now / average / max), % of pairs within the Sync threshold, shapes and whether depth was resized."""
-    if not oak_camera_service.depth_available():
-        raise HTTPException(status_code=503, detail="Depth not available")
-    res = oak_camera_service.get_sync_status()
-    if res is None:
-        raise HTTPException(status_code=503, detail="No synced RGB+depth pair yet")
-    return res
-
-
-@router.get("/depth/snapshot")
-async def depth_snapshot(
-    format: str = Query("jpeg", description="Output format: 'jpeg' (fast preview), 'png' (lossless color), or '16bit_png' (lossless raw millimeters)")
-):
-    """Single depth snapshot in JPEG, lossless PNG, or 16-bit raw millimeter PNG."""
-    if not oak_camera_service.depth_available():
-        raise HTTPException(status_code=503, detail="Depth not available")
-
-    # 1. Genuine 16-bit lossless PNG (stores raw millimeters directly)
-    if format == "16bit_png":
-        depth = oak_camera_service.get_latest_depth_frame()
-        if depth is None:
-            raise HTTPException(status_code=503, detail="No depth frame yet")
-        ok, buf = cv2.imencode(".png", depth)
-        if not ok:
-            raise HTTPException(status_code=500, detail="Failed to encode 16-bit PNG")
-        return Response(content=buf.tobytes(), media_type="image/png")
-
-    # 2. Lossless 8-bit colorized PNG
-    if format == "png":
-        depth = oak_camera_service.get_latest_depth_frame()
-        if depth is None:
-            raise HTTPException(status_code=503, detail="No depth frame yet")
-        lo, hi = oak_camera_service._depth_min_mm, oak_camera_service._depth_max_mm
-        valid = depth > 0
-        norm = (np.clip(depth, lo, hi).astype(np.float32) - lo) * (255.0 / max(hi - lo, 1))
-        color = cv2.applyColorMap(norm.astype(np.uint8), cv2.COLORMAP_TURBO)
-        color[~valid] = 0
-        ok, buf = cv2.imencode(".png", color)
-        if not ok:
-            raise HTTPException(status_code=500, detail="Failed to encode PNG")
-        return Response(content=buf.tobytes(), media_type="image/png")
-
-    # 3. Default fast JPEG
-    jpeg = oak_camera_service.get_depth_jpeg()
-    if jpeg is None:
-        await asyncio.sleep(0.3)
-        jpeg = oak_camera_service.get_depth_jpeg()
-    if jpeg is None:
-        raise HTTPException(status_code=503, detail="No depth frame yet")
-    return Response(content=jpeg, media_type="image/jpeg")
-
-
-@router.get("/depth/raw")
-async def depth_raw():
-    """Download the raw uncompressed depth frame as a raw binary 16-bit uint16 buffer (in millimeters).
-    Dimensions are provided in X-Depth-Width and X-Depth-Height HTTP response headers.
-    """
-    if not oak_camera_service.depth_available():
-        raise HTTPException(status_code=503, detail="Depth not available")
-    depth = oak_camera_service.get_latest_depth_frame()
-    if depth is None:
-        raise HTTPException(status_code=503, detail="No depth frame yet")
-    h, w = depth.shape[:2]
-    return Response(
-        content=depth.tobytes(),
-        media_type="application/octet-stream",
-        headers={
-            "X-Depth-Width": str(w),
-            "X-Depth-Height": str(h),
-            "X-Depth-Dtype": "uint16",
-            "Cache-Control": "no-cache",
-        },
-    )
-
-
 @router.get("/depth/point")
 def depth_point(
     x: float = Query(..., ge=0.0, le=1.0, description="0..1 across the depth image (left to right)"),
@@ -562,45 +432,6 @@ async def get_available_devices():
     return devices
 
 
-# ==================== Camera Hardware Calibration & Intrinsics ====================
-
-@router.get("/calibration")
-def get_camera_calibration():
-    """
-    Read genuine hardware calibration matrix and intrinsics from OAK-D camera EEPROM.
-    Automatically detects the camera resolution from the active stream or hardware sensor.
-    Returns JSON with camera_matrix, fx, fy, cx, cy, distortion, and formatted YAML string.
-    """
-    try:
-        res = oak_camera_service.get_hardware_calibration()
-        if res.get("status") == "error":
-            raise HTTPException(status_code=404, detail=res.get("message"))
-        return res
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to get hardware calibration")
-        raise HTTPException(status_code=500, detail=f"Failed to read camera calibration: {e}")
-
-
-@router.get("/calibration/yaml")
-def get_camera_calibration_yaml():
-    """
-    Returns the exact CAMERA_MATRIX YAML text representation directly using genuine
-    hardware calibration dimensions, ready to view or copy into configuration files.
-    """
-    try:
-        res = oak_camera_service.get_hardware_calibration()
-        if res.get("status") == "error":
-            raise HTTPException(status_code=404, detail=res.get("message"))
-        return Response(content=res.get("yaml_string", ""), media_type="text/yaml")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to get hardware calibration YAML")
-        raise HTTPException(status_code=500, detail=f"Failed to read camera calibration: {e}")
-
-
 # ==================== Camera Controls ====================
 
 @router.post("/controls/calibrate")
@@ -622,11 +453,6 @@ class CameraControlsRequest(BaseModel):
     focus: Optional[int] = None
     brightness: Optional[int] = None
     contrast: Optional[int] = None
-    auto_focus: Optional[bool] = None
-    autoFocus: Optional[bool] = None
-    auto_exposure: Optional[bool] = None
-    autoExposure: Optional[bool] = None
-    reset: Optional[bool] = None
     save_to_db: Optional[bool] = None
 
 @router.post("/controls/reset")
@@ -658,26 +484,17 @@ def update_controls(
     focus: int | None = None,
     brightness: int | None = None,
     contrast: int | None = None,
-    auto_focus: bool | None = None,
-    auto_exposure: bool | None = None,
-    reset: bool | None = None,
     save_to_db: bool | None = None,
 ):
     if oak_camera_service._active_recording is not None:
         raise HTTPException(status_code=409, detail="Camera controls are locked during active recording")
     try:
-        is_reset = (body.reset if body and body.reset is not None else reset)
-        if is_reset:
-            return oak_camera_service.reset_controls()
-
         exp = body.exposure if body and body.exposure is not None else exposure
         g = body.gain if body and body.gain is not None else gain
         f = body.focus if body and body.focus is not None else focus
         b = body.brightness if body and body.brightness is not None else brightness
         c = body.contrast if body and body.contrast is not None else contrast
         mode = body.control_mode if body and body.control_mode is not None else control_mode
-        af = (body.auto_focus if body and body.auto_focus is not None else (body.autoFocus if body and body.autoFocus is not None else auto_focus))
-        ae = (body.auto_exposure if body and body.auto_exposure is not None else (body.autoExposure if body and body.autoExposure is not None else auto_exposure))
         should_save = (body.save_to_db if body and body.save_to_db is not None else save_to_db)
 
         oak_camera_service.update_controls(
@@ -686,10 +503,7 @@ def update_controls(
             focus=f,
             brightness=b,
             contrast=c,
-            auto_focus=af,
-            auto_exposure=ae,
             control_mode=mode,
-            reset=is_reset,
         )
 
         if should_save:
@@ -735,7 +549,6 @@ async def start_inference(session_id: str, body: InferenceStartBody = InferenceS
         if not body.offline and not oak_camera_service._is_running:
             try:
                 from app.core.database import SessionLocal
-                from app.services import camera_service
                 db = SessionLocal()
                 cam = None
                 try:
@@ -793,22 +606,6 @@ async def stop_inference():
         realtime_log_service.add_log("inference", "CRASH", f"Inference stop failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to stop inference: {e}")
 
-@router.get("/inference/status/{session_id}")
-async def get_camera_inference_status(session_id: str):
-    try:
-        from app.ml.camera_inference_service import get_camera_session_stats
-        status = get_camera_session_stats(session_id)
-        if not status:
-            return {"status": "idle", "session_id": session_id}
-        return status
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[API ERROR] GET /oak/inference/status/{session_id}: {e}", exc_info=True)
-        realtime_log_service.add_log("inference", "CRASH", f"Get inference status failed: {e}", "error")
-        raise HTTPException(status_code=500, detail=f"Failed to get inference status: {e}")
-
-
 @router.websocket("/inference/ws/{session_id}")
 async def inference_ws(websocket: WebSocket, session_id: str):
     """WebSocket that streams inference results to the UI.
@@ -853,13 +650,17 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                 logger.info(
                     f"[INFERENCE WS] #{results_sent} → status={result.get('status')} | "
                     f"detections={len(result.get('detections', []))} | "
-                    f"fps={result.get('metrics', {}).get('fps', '?')} | "
-                    f"latency={result.get('metrics', {}).get('latency_ms', '?')}ms"
+                    f"fps={result.get('fps', '?')} | "
+                    f"model_fps={result.get('model_fps', '?')} | "
+                    f"frame_time={result.get('frame_time_ms', '?')}ms | "
+                    f"latency={result.get('latency_ms', '?')}ms"
                 )
             else:
                 logger.debug(f"[INFERENCE WS] #{results_sent} → detections={len(result.get('detections', []))}")
 
             ws_result = dict(result)
+            if isinstance(ws_result.get("frame"), int):
+                ws_result.setdefault("frame_index", ws_result["frame"])
             if "_raw_frame" in ws_result:
                 frame = ws_result.pop("_raw_frame")
                 loop = asyncio.get_running_loop()

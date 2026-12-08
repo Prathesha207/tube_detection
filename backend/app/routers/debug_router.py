@@ -64,15 +64,17 @@ def ml_module_info():
         file_path = getattr(tube_analyzer, "__file__", None)
         
         wheel_error = getattr(tube_analyzer, "_WHEEL_ERROR", None)
-        wheel_module = getattr(tube_analyzer, "rvf", None)
-        wheel_module_path = getattr(wheel_module, "__file__", None)
+        hta_cls = getattr(tube_analyzer, "HeadTailAnalyzer", None)
         loaded_info = getattr(tube_analyzer, "WHEEL_INFO", {})
 
         try:
             import head_tail_analyzer as _hta
+            from head_tail_analyzer import main as _hta_main
             runtime_package_version = getattr(_hta, "__version__", None)
+            wheel_module_path = getattr(_hta_main, "__file__", None)
         except Exception:
             runtime_package_version = None
+            wheel_module_path = loaded_info.get("file")
 
         loaded_distribution, installed_distributions = _wheel_distributions_for_module(wheel_module_path)
         distribution_version = loaded_distribution.get("version") if loaded_distribution else None
@@ -89,16 +91,16 @@ def ml_module_info():
             and runtime_package_version != distribution_version
         )
         stale_loaded_module = disk_changed_since_import or version_mismatch
-        required_wheel_functions = getattr(tube_analyzer, "_REQUIRED_WHEEL_FUNCS", ())
+        required_methods = getattr(tube_analyzer, "_REQUIRED_HTA_METHODS", ())
         missing_wheel_functions = [
-            name for name in required_wheel_functions
-            if wheel_module is None or not hasattr(wheel_module, name)
+            name for name in required_methods
+            if hta_cls is None or not hasattr(hta_cls, name)
         ]
 
         if wheel_error:
             msg = f"ML code imported, but the core engine failed to load: {wheel_error}"
             ready = False
-        elif wheel_module is None or missing_wheel_functions:
+        elif hta_cls is None or missing_wheel_functions:
             msg = f"The loaded analyzer wheel is missing required API: {missing_wheel_functions}"
             ready = False
         elif stale_loaded_module:
@@ -162,7 +164,7 @@ def model_status():
         "configured_model_path": MODEL_PATH,
         "config_path": CONFIG_PATH,
         "active_model_path": getattr(shared_analyzer, "model_path", None),
-        "active_model_classes": getattr(getattr(shared_analyzer, "model", None), "names", None),
+        "active_model_classes": getattr(shared_analyzer, "model_names", None),
         "active_analyzer_settings": (
             shared_analyzer.describe_settings()
             if shared_analyzer and hasattr(shared_analyzer, "describe_settings")
@@ -176,7 +178,7 @@ def model_status():
         "needs_reload": needs_reload,
         "has_shared_camera_analyzer": bool(_shared_camera_analyzer is not None),
         "has_video_shared_analyzer": bool(getattr(video_inference_service, "_shared_analyzer", None) is not None),
-        "active_classes": getattr(shared_analyzer.model, "names", None) if shared_analyzer and hasattr(shared_analyzer, "model") else None,
+        "active_classes": getattr(shared_analyzer, "model_names", None),
         "device": getattr(getattr(shared_analyzer, "cfg", None), "device", None) if shared_analyzer else None,
     }
 
@@ -208,7 +210,7 @@ def reload_model():
         try:
             import numpy as np
             dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
-            new_analyzer.process_frame(dummy)
+            new_analyzer.infer(dummy)
         except Exception:
             pass
 
@@ -218,7 +220,7 @@ def reload_model():
         return {
             "status": "success",
             "message": f"Successfully hot-reloaded model from {MODEL_PATH}",
-            "classes": getattr(new_analyzer.model, "names", None),
+            "classes": getattr(new_analyzer, "model_names", None),
             "model_mtime": new_analyzer.model_mtime,
             "device": new_analyzer.cfg.device,
         }

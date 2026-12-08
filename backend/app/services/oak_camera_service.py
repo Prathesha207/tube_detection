@@ -1,11 +1,9 @@
 from app.ml.camera_inference_service import close_camera_session
 import asyncio
-import base64
 import os
 import threading
 import time
 from collections import deque
-from datetime import timedelta
 from queue import Queue, Empty, Full
 
 import cv2
@@ -70,9 +68,6 @@ class OakCameraService:
         self._mjpeg_dai_queue = None
         self._raw_dai_queue = None
         self._control_queue = None
-        self._sync_dai_queue = None
-        self._sync_thread: threading.Thread | None = None
-        self._sync_stop = threading.Event()
 
         # ---- Depth (optional stereo depth; isolated from the RGB path) ----
         # OAK_DEPTH_ENABLED=0 turns depth off completely (RGB behaves exactly as before).
@@ -518,8 +513,6 @@ class OakCameraService:
                 except Exception as depth_q_err:
                     logger.warning(f"[PIPELINE] Depth output queue creation failed: {depth_q_err}")
 
-            self._sync_dai_queue = None
-
             # --- Camera control input ---
             self._control_queue = cam.inputControl.createInputQueue(maxSize=4, blocking=False)
 
@@ -715,32 +708,6 @@ class OakCameraService:
             self._blend_cache = (seq, jpeg)
             return self._blend_cache
 
-    def get_sync_status(self) -> dict | None:
-        """Numbers that prove (or disprove) RGB/depth sync for the pair currently going to the ML."""
-        fd = self._latest_frame_data
-        if fd is None or len(fd) < 5:
-            return None
-        bgr, depth, seq = fd[0], fd[1], fd[2]
-        info = dict(fd[5]) if len(fd) > 5 and fd[5] else {}
-        hist = list(self._sync_dt_hist)
-        thr = 25.0
-        return {
-            "pair_seq": int(seq),
-            "mode": "hardware_sync_node" if self._sync_dai_queue is not None else "fallback_direct_queues",
-            "rgb_shape": list(bgr.shape[:2]) if bgr is not None else None,
-            "depth_shape": list(depth.shape[:2]) if depth is not None else None,
-            "depth_native_shape": list(info["depth_native"]) if info.get("depth_native") else None,
-            "depth_resized_to_rgb": bool(info.get("depth_resized")),
-            "aligned_to_rgb": self._depth_align_rgb,
-            "dt_ms_now": info.get("dt_ms"),
-            "dt_ms_avg": round(sum(hist) / len(hist), 2) if hist else None,
-            "dt_ms_max": round(max(hist), 2) if hist else None,
-            "pct_pairs_within_threshold": round(100.0 * sum(1 for x in hist if x <= thr) / len(hist), 1) if hist else None,
-            "threshold_ms": thr,
-            "pairs_measured": len(hist),
-            "depth_valid_pct": round(100.0 * float((depth > 0).mean()), 1) if depth is not None else None,
-        }
-
     def get_depth_telemetry(self) -> dict | None:
         """Instant statistical summary of the latest depth frame (center, valid %, range)."""
         depth = self._latest_depth
@@ -879,7 +846,6 @@ class OakCameraService:
                 self._is_running = False
                 self._mjpeg_dai_queue = None
                 self._raw_dai_queue = None
-                self._sync_dai_queue = None
                 self._control_queue = None
                 self._latest_jpeg = None
                 self._latest_bgr = None
@@ -905,13 +871,11 @@ class OakCameraService:
             self._hires_stop.set()
             self._convert_stop.set()
             self._depth_stop.set()
-            self._sync_stop.set()
             self._inference_stop.set()
 
             # Invalidate queues so callers know device is unavailable
             self._mjpeg_dai_queue = None
             self._raw_dai_queue = None
-            self._sync_dai_queue = None
             self._control_queue = None
             self._depth_dai_queue = None
             self._pipeline = None
@@ -951,7 +915,6 @@ class OakCameraService:
 
             if self._inference_session_id:
                 try:
-                    from app.ml.camera_inference_service import close_camera_session
                     close_camera_session(self._inference_session_id)
                 except Exception as close_err:
                     logger.debug(f"[CAMERA] Error closing session on device lost: {close_err}")
@@ -1146,150 +1109,6 @@ class OakCameraService:
                 break
         if drained:
             logger.info(f"[CAPTURE] Drained {drained} stale hi-res packets")
-
-    def _sync_capture_loop(self) -> None:
-        """Unified capture loop draining the DepthAI Sync queue (RGB + Depth paired).
-        Feeds live stream, depth stream, and AI inference from the exact same frames.
-        """
-        logger.info("[SYNC-CAPTURE] Loop started")
-        q = self._sync_dai_queue
-        seq = 0
-        frames_count = 0
-        record_frames = 0
-        last_log = time.time()
-
-        try:
-            while not self._sync_stop.is_set() and self._is_running:
-                if q is None:
-                    break
-                try:
-                    group = q.tryGet()
-                except Exception as e:
-                    logger.error(f"[SYNC-CAPTURE] tryGet failed: {e}")
-                    break
-
-                if group is None:
-                    time.sleep(0.001)
-                    continue
-
-                rgb_pkt = None
-                try:
-                    rgb_pkt = group["rgb"]
-                except Exception:
-                    rgb_pkt = None
-
-                depth_pkt = None
-                try:
-                    depth_pkt = group["depth"]
-                except Exception:
-                    depth_pkt = None
-
-                if rgb_pkt is None:
-                    continue
-
-                # 1. RGB Frame conversion
-                try:
-                    bgr_frame = rgb_pkt.getCvFrame()
-                except Exception as cv_err:
-                    logger.error(f"[SYNC-CAPTURE] getCvFrame failed: {cv_err}")
-                    continue
-
-                if not self._is_tone_neutral():
-                    bgr_frame = self._apply_adjustments(bgr_frame)
-
-                # 2. Depth Frame extraction & shape verification
-                depth_frame = None
-                if depth_pkt is not None:
-                    try:
-                        depth_frame = depth_pkt.getFrame()  # uint16 mm
-                        if depth_frame is not None and depth_frame.shape[:2] != bgr_frame.shape[:2]:
-                            depth_frame = cv2.resize(
-                                depth_frame,
-                                (bgr_frame.shape[1], bgr_frame.shape[0]),
-                                interpolation=cv2.INTER_NEAREST
-                            )
-                    except Exception as d_err:
-                        logger.debug(f"[SYNC-CAPTURE] Depth getFrame error: {d_err}")
-
-                seq += 1
-                frames_count += 1
-                now = time.time()
-                hw_ts = rgb_pkt.getTimestamp().total_seconds() if hasattr(rgb_pkt, "getTimestamp") else now
-
-                # Pair metadata: proves RGB and depth came from the same Sync group.
-                pair_info = {"seq": seq, "rgb_ts": hw_ts, "depth_ts": None, "dt_ms": None,
-                             "rgb_seq": None, "depth_seq": None, "depth_native": None,
-                             "depth_resized": False}
-                try:
-                    pair_info["rgb_seq"] = int(rgb_pkt.getSequenceNum())
-                except Exception:
-                    pass
-                if depth_pkt is not None:
-                    try:
-                        d_ts = depth_pkt.getTimestamp().total_seconds()
-                        pair_info["depth_ts"] = d_ts
-                        pair_info["dt_ms"] = abs(hw_ts - d_ts) * 1000.0
-                        self._sync_dt_hist.append(pair_info["dt_ms"])
-                    except Exception:
-                        pass
-                    try:
-                        pair_info["depth_seq"] = int(depth_pkt.getSequenceNum())
-                        nat = (int(depth_pkt.getHeight()), int(depth_pkt.getWidth()))
-                        pair_info["depth_native"] = nat
-                        pair_info["depth_resized"] = nat != tuple(bgr_frame.shape[:2])
-                    except Exception:
-                        pass
-
-                # 3. Atomic state update (bgr + depth + metadata travel together as ONE pair)
-                with self._capture_lock:
-                    self._latest_bgr = bgr_frame
-                    self._latest_bgr_seq = seq
-                    self._latest_depth = depth_frame
-                    self._latest_frame_data = (bgr_frame, depth_frame, seq, now, hw_ts, pair_info)
-
-                # Feed active recording session if one is running
-                if self._active_recording is not None:
-                    self._active_recording.add_frame(bgr_frame)
-                    record_frames += 1
-
-                # 4. Stream preview encoding (MJPEG for RAW view in browser)
-                has_subscribers = len(self._stream_subscribers) > 0 or self._stream_queue is not None
-                if has_subscribers:
-                    ok, jpeg_buf = cv2.imencode(".jpg", bgr_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                    if ok:
-                        jpeg_bytes = jpeg_buf.tobytes()
-                        self._latest_jpeg = jpeg_bytes
-                        loop = self._server_loop
-                        if loop is not None and not loop.is_closed():
-                            try:
-                                loop.call_soon_threadsafe(self._push_sync, jpeg_bytes)
-                            except Exception:
-                                pass
-
-                # 5. Depth buffer and preview rendering
-                if depth_frame is not None:
-                    with self._depth_buffer_lock:
-                        self._depth_buffer.append((hw_ts, seq, depth_frame))
-                    if (now - self._depth_last_view < 5.0) or self._latest_depth_jpeg is None:
-                        self._latest_depth_jpeg = self._render_depth_jpeg(depth_frame)
-
-                # Periodic telemetry logging
-                if now - last_log >= 5.0:
-                    elapsed = now - last_log
-                    real_fps = frames_count / max(elapsed, 0.001)
-                    val_pct = 100.0 * float((depth_frame > 0).mean()) if depth_frame is not None else 0.0
-                    rec_str = f" | recording: True ({record_frames} frames fed)" if self._active_recording is not None else ""
-                    logger.info(f"[SYNC-CAPTURE] FPS: {real_fps:.1f} | Shape: {bgr_frame.shape} | Depth valid: {val_pct:.0f}%{rec_str}")
-                    frames_count = 0
-                    record_frames = 0
-                    last_log = now
-
-        except Exception as e:
-            if not self._sync_stop.is_set():
-                logger.error(f"[SYNC-CAPTURE] Thread error: {e}", exc_info=True)
-                self._on_device_lost(f"Sync capture error: {e}")
-        finally:
-            logger.info("[SYNC-CAPTURE] Thread ended")
 
     # ---- Thread 1: MJPEG consumer ----
 
@@ -1712,10 +1531,6 @@ class OakCameraService:
             except asyncio.QueueFull:
                 pass
 
-    async def _async_stream_push(self, jpeg: bytes) -> None:
-        """Async fallback for pushing into client queues."""
-        self._push_sync(jpeg)
-
     def subscribe_stream(self) -> asyncio.Queue:
         try:
             self._server_loop = asyncio.get_running_loop()
@@ -1750,9 +1565,6 @@ class OakCameraService:
         else:
             self._stream_queue = None
         logger.info(f"[STREAM] Client unsubscribed — remaining subscribers: {len(self._stream_subscribers)}")
-
-    def _open_stream_queue(self) -> asyncio.Queue:
-        return self.subscribe_stream()
 
     def _close_stream_queue(self, q: asyncio.Queue | None = None) -> None:
         self.unsubscribe_stream(q)
@@ -2184,18 +1996,6 @@ class OakCameraService:
         fps_window_start = time.time()
         current_fps     = 0.0
 
-        def _get_gpu_usage() -> float:
-            try:
-                import subprocess
-                out = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=utilization.gpu",
-                    "--format=csv,noheader,nounits"],
-                    timeout=1,
-                )
-                return float(out.decode().strip().split("\n")[0])
-            except Exception:
-                return -1.0
-
         last_seen_seq = -1
         _live_frame_count = 0
 
@@ -2286,25 +2086,12 @@ class OakCameraService:
                     if depth_frame is None and self._depth_enabled:
                         depth_frame = self.get_synchronized_depth(hw_ts) or self._latest_depth
 
-                # ── Online frame normalization ────────────────────────────────
-                if not self._inference_offline:
-                    _fmt = "FFV1"
-                    if _fmt == "MJPEG":
-                        _ok, _buf = cv2.imencode(
-                            ".jpg", frame,
-                            [cv2.IMWRITE_JPEG_QUALITY, 95],
-                        )
-                        if _ok:
-                            frame = cv2.imdecode(_buf, cv2.IMREAD_COLOR)
-
                 # ── Run inference + measure latency ───────────────────────────
                 t_start = time.perf_counter()
                 infer_res = analyze_camera_frame(
                     frame if not self._inference_offline else frame.copy(),
                     session_id,
                     depth_frame=depth_frame,
-                    video_name=self._current_video_name,
-                    wait_for_model=self._inference_offline,
                     frame_seq=self._offline_frame_index if self._inference_offline else _live_frame_count,
                 )
                 latency_ms = (time.perf_counter() - t_start) * 1000
@@ -2350,16 +2137,21 @@ class OakCameraService:
                     result["pair_dt_ms"] = round(pair_info["dt_ms"], 2) if pair_info.get("dt_ms") is not None else None
                 _fp = result.get("frames_processed")
                 result["frames_processed"] = _live_frame_count if not self._inference_offline else (_fp if _fp is not None else self._offline_frame_index)
+                result["frame_index"] = result.get("frame") if isinstance(result.get("frame"), int) else result["frames_processed"]
                 result["frame"] = result["frames_processed"]
                 result["capture_age_ms"] = round((time.time() - frame_ts) * 1000, 1) if (not self._inference_offline and frame_ts) else round(latency_ms, 1)
+                model_frame_ms = float(result.get("frame_time_ms") or latency_ms)
+                model_fps_val = float(result.get("model_fps") or (round(1000.0 / model_frame_ms, 1) if model_frame_ms > 0 else 0.0))
+                result["model_fps"] = model_fps_val
+                result["frame_time_ms"] = round(model_frame_ms, 2)
                 result["latency_ms"] = round(latency_ms, 1)
-                result["frame_time_ms"] = round(latency_ms, 1)
                 result["fps"] = display_fps
                 result["metrics"] = {
                     "fps":            display_fps,
+                    "model_fps":      model_fps_val,
                     "gpu_pct":        round(gpu_pct, 1),
                     "latency_ms":     round(latency_ms, 1),
-                    "frame_time_ms":  round(latency_ms, 1),
+                    "frame_time_ms":  round(model_frame_ms, 2),
                     "capture_age_ms": result["capture_age_ms"],
                 }
 
@@ -2579,19 +2371,6 @@ class OakCameraService:
         logger.info(f"[OFFLINE] Thread started — {len(video_paths)} video(s), first: {video_paths[0]}")
         return True
 
-    # def _stop_offline_thread(self) -> None:
-    #     if not (self._offline_thread and self._offline_thread.is_alive()):
-    #         return
-
-    #     logger.info("[OFFLINE] Stopping thread...")
-    #     self._offline_stop.set()
-    #     self._offline_thread.join(timeout=5.0)
-    #     if self._offline_thread.is_alive():
-    #         logger.warning("[OFFLINE] Thread did not stop in time")
-    #     self._offline_thread = None
-    #     self._latest_bgr = None
-    #     logger.info("[OFFLINE] Thread stopped")
-    
     def _stop_offline_thread(self) -> None:
         if self._offline_thread is None:
             return
@@ -2784,8 +2563,6 @@ class OakCameraService:
         }
 
     def stop_inference(self) -> dict:
-        from app.ml.camera_inference_service import close_camera_session
-
         logger.info("[INFERENCE] Stopping...")
         self._inference_stop.set()
         
@@ -2793,22 +2570,11 @@ class OakCameraService:
         if self._offline_thread and self._offline_thread.is_alive():
             self._stop_offline_thread()
 
-        # BUGFIX: this used to join(timeout=2.0), log a warning if the thread
-        # was still alive, and then fall through anyway to unconditionally
-        # call clear_session() -> app_state.exit_inference("camera") and null
-        # out self._inference_thread. That releases the cross-kind GPU claim
-        # (and defeats start_inference()'s "already_running" guard) while the
-        # worker thread can still be mid-call inside analyzer.process_frame()
-        # on the GPU. The very next /video/start can then pass
-        # try_enter_inference("video") and load a second TubeAnalyzer onto
-        # the same GPU while the camera thread is still using it -- two
-        # threads hitting the same CUDA context concurrently, which is
-        # exactly the kind of thing that can wedge the whole process badly
-        # enough to look like "backend OFFLINE". This is the backend half of
-        # the race useInferenceLoop.ts's "GPU-contention fix" comment was
-        # working around from the frontend side.
+        # Ensure the worker thread exits before releasing the inference session,
+        # otherwise a concurrent start call could hit the CUDA context while
+        # process_frame() is still finishing.
         #
-        # Fix: only release the claim / clear the session once the thread is
+        # Fix: clear the session only once the thread has exited.
         # actually confirmed dead. If it's still alive after the timeout, we
         # leave self._inference_thread pointing at it (so start_inference()'s
         # existing "already_running" guard keeps correctly refusing a new
@@ -2880,20 +2646,6 @@ class OakCameraService:
                 except Exception:
                     break
         return {"status": "stopped"}
-
-    async def get_inference_result(self, timeout: float = 1.0) -> dict | None:
-        if self._inference_result_queue is None:
-            return None
-        try:
-            res = await asyncio.wait_for(self._inference_result_queue.get(), timeout=timeout)
-            while not self._inference_result_queue.empty():
-                try:
-                    res = self._inference_result_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-            return res
-        except asyncio.TimeoutError:
-            return None
 
     # ==================== Recording ====================
 

@@ -1,14 +1,16 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import type { LogEntry } from '../types';
 import { MAX_LOG_ENTRIES, TOAST_AUTO_DISMISS_MS } from '../utils/constants';
 
-export type ToastMessage = { type: 'error' | 'success' | 'info'; message: string };
+export type ToastType = 'error' | 'success' | 'info';
+
+export interface ToastMessage {
+  type: ToastType;
+  message: string;
+}
 
 export function useToastAndLogs() {
-  // Toast notification state
   const [toast, setToast] = useState<ToastMessage | null>(null);
-
-  // Metrics & Logs State
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const showToast = useCallback((type: 'error' | 'success' | 'info', message: string) => {
@@ -18,7 +20,18 @@ export function useToastAndLogs() {
     }, TOAST_AUTO_DISMISS_MS);
   }, []);
 
-  // Helper to add log entry
+  // Bridge imperative showToast() custom events from lib/toast.ts into the UI Toast component.
+  useEffect(() => {
+    const onAppToast = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail?.message) return;
+      const mappedType: ToastType = detail.type === 'warning' ? 'info' : (detail.type || 'info');
+      showToast(mappedType, String(detail.message));
+    };
+    window.addEventListener('app-toast', onAppToast);
+    return () => window.removeEventListener('app-toast', onAppToast);
+  }, [showToast]);
+
   const addLog = useCallback((message: string, level: LogEntry['level'] = 'info') => {
     const now = new Date();
     const timeStr = now.toTimeString().split(' ')[0];

@@ -52,13 +52,6 @@ export const cameraService = {
     return res.data;
   },
 
-  async saveCamera(data: CameraData) {
-    if (data.id) {
-      return await this.updateCamera(data.id, data);
-    }
-    return await this.createCamera(data);
-  },
-
   async start(payload?: { camera_id?: number; ip_address?: string }) {
     const res = await api.post("/oak/start", payload || {});
     if (res.data?.status === 'error') {

@@ -76,7 +76,7 @@ trace_still_px: 6         # exit point moved <= 6 px -> still: trace end = stead
 trace_still_frames: 15    # moved more -> follows the new position in the same frame (no lag)
 trace_min_px: 0           # keep every trace, even 5-10 px long
 trace_min_area: 10        # px²: smallest tube piece outside the wrapper that gets a trace
-trace_dedupe_px: 10       # two traces starting within 10 px = the same exit: shown once, older tube id
+trace_dedupe_px: 3      # two traces starting within 10 px = the same exit: shown once, older tube id
  
 # 10. speed (none of these change what the model sees)
 half: true                # FP16 on the GPU. Set false once and compare counts if in doubt

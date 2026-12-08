@@ -29,7 +29,7 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
     return null;
   }
 
-  const activeTubes = tubes.filter((t) => !(t as any).held && t.status !== 'COASTED' && !t.is_coasting);
+  const activeTubes = tubes.filter((t) => !t.held && t.status !== 'COASTED');
   const headsCount = activeTubes.filter((t) => t.role === 'HEAD').length;
   const tailsCount = activeTubes.filter((t) => t.role === 'TAIL').length;
 
@@ -66,11 +66,11 @@ export const DetectionMiniCard: React.FC<DetectionMiniCardProps> = ({
               </div>
 
               <div className="flex items-center gap-1 text-[9.5px] font-mono shrink-0">
-                <span className="inline-flex items-center px-1 py-0.2 rounded bg-sky-500/15 text-sky-400 font-bold">
+                <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 font-bold">
                   {headsCount}H
                 </span>
-                <span className="text-[var(--border-color)]">•</span>
-                <span className="inline-flex items-center px-1 py-0.2 rounded bg-slate-500/15 text-slate-300 font-bold">
+                <span className="text-[var(--text-secondary)] opacity-60">•</span>
+                <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 font-bold">
                   {tailsCount}T
                 </span>
                 <button

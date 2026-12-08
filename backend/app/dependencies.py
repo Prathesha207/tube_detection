@@ -1,5 +1,4 @@
 from app.core.database import SessionLocal
-from fastapi import Depends
 
 def get_db():
     db = SessionLocal()

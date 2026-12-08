@@ -319,11 +319,6 @@ def _save_stored_config(cfg: dict) -> None:
         logger.warning(f"[CONFIG] Failed to write basic_config.json: {e}")
 
 
-def get_inference_config(db: Session):
-    cfg = _load_stored_config()
-    return cfg.get("inference", {"mode": "production"})
-
-
 def update_inference_mode(db: Session, mode: str):
     cfg = _load_stored_config()
     cfg.setdefault("inference", {})["mode"] = mode

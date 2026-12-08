@@ -163,9 +163,8 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
   const validTubes = useMemo(() => {
     return tubes.filter((tube) => {
       return (
-        !(tube as any).held &&
+        !tube.held &&
         tube.status !== 'COASTED' &&
-        !tube.is_coasting &&
         Number.isFinite(tube.x) &&
         Number.isFinite(tube.y) &&
         Number.isFinite(tube.width) &&
@@ -292,7 +291,7 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                   <path
                     key={seg.key}
                     d={seg.pathD}
-                    fill={palette.maskBeforeFill}
+                    fill={seg.isAfterWrapper ? palette.maskAfterFill : palette.maskBeforeFill}
                     stroke={palette.stroke}
                     strokeWidth={isFocused ? 1.4 : 1.0}
                     strokeLinejoin="round"
@@ -422,7 +421,7 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
         const palette = getTubePalette(tube.tube_color, tube.role);
         const isDimmed = focusedTubeId != null && tube.id !== focusedTubeId;
         const effectiveZIndex = isSelected || isHovered ? 50 : placement.zIndex;
-        const isCoasting = tube.status === 'COASTED' || Boolean(tube.is_coasting);
+        const isCoasting = tube.status === 'COASTED' || Boolean(tube.held);
         const tooltipBelow = tube.y < 20;
 
         return (
@@ -515,11 +514,6 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                           : `${tube.width_px?.toFixed(0)}px`}
                     </span>
                   )}
-                  {tube.pair_id != null && (
-                    <span className="text-emerald-400 font-bold">
-                      T{tube.pair_id}
-                    </span>
-                  )}
                 </span>
               </div>
             )}
@@ -569,12 +563,14 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                     </div>
                   )}
 
-                  {/* <div className="flex items-center justify-between text-[var(--text-secondary)]">
-                    <span>Pair:</span>
-                    <span className={tube.pair_id != null ? 'text-emerald-600 dark:text-emerald-400 font-bold font-mono' : 'text-[var(--text-secondary)] font-mono'}>
-                      {tube.pair_id != null ? `Tube #${tube.pair_id}` : 'null'}
-                    </span>
-                  </div> */}
+                  {tube.xyz_m && (
+                    <div className="flex items-center justify-between gap-4 text-[var(--text-secondary)]">
+                      <span className="whitespace-nowrap">XYZ (m):</span>
+                      <span className="font-mono text-[9.5px] text-[var(--text-primary)]">
+                        {tube.xyz_m.map((v) => Number(v).toFixed(3)).join(', ')}
+                      </span>
+                    </div>
+                  )}
 
                   {tube.size && (
                     <div className="flex items-center justify-between gap-4 text-[var(--text-secondary)]">

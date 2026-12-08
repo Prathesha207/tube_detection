@@ -675,7 +675,6 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
 
                   <div className="text-[10px] text-[var(--text-muted)] flex items-center justify-between">
                     <span>Camera recordings and inference outputs save here automatically.</span>
-                    {/* <span className="font-semibold text-emerald-600 dark:text-emerald-400">Persisted in database</span> */}
                   </div>
                 </div>
               </div>
@@ -1137,25 +1136,21 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
             <div className="p-2.5 rounded-xl bg-[var(--accent-pond-subtle)] border border-[var(--border-color)] text-xs leading-relaxed text-[var(--text-primary)]">
               <div className="font-bold flex items-center gap-1.5 text-[var(--accent-pond)] mb-0.5">
                 <Cpu className="w-3.5 h-3.5" />
-                On-Device VPU Neural Engine
+                OAK-D RGB + Stereo Depth Pipeline
               </div>
-              The YOLOv8-TubeTracker model runs entirely on the Myriad X / Keem Bay VPU inside the OAK camera, outputting bounding box coordinates directly at zero CPU overhead.
+              OAK-D streams synchronized RGB and uint16 aligned depth frames to the backend HeadTailAnalyzer (YOLO11-seg) for 3D width and trace measurement.
             </div>
 
             <div className="space-y-1.5 text-xs">
               <div className="flex justify-between py-1 border-b border-[var(--border-color)]">
                 <span className="text-[var(--text-secondary)]">Pipeline Mode</span>
-                <span className="font-mono font-bold text-[var(--accent-pond)]">DepthAI Spatial Detection (YOLOv8)</span>
+                <span className="font-mono font-bold text-[var(--accent-pond)]">DepthAI RGB+Depth + YOLO11-seg</span>
               </div>
               <div className="flex justify-between py-1 border-b border-[var(--border-color)]">
                 <span className="text-[var(--text-secondary)]">Hardware Status</span>
                 <span className={`font-mono font-bold ${config.connected ? 'text-emerald-500' : 'text-slate-400'}`}>
                   {config.connected ? 'Online • DepthAI Device Connected' : 'Standby • No Device Connected'}
                 </span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-[var(--border-color)]">
-                <span className="text-[var(--text-secondary)]">Target VPU Latency</span>
-                <span className="font-mono font-bold text-[var(--text-primary)]">~6.4 ms / frame</span>
               </div>
               <div className="flex justify-between py-1">
                 <span className="text-[var(--text-secondary)]">Active Profile</span>

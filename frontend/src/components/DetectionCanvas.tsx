@@ -1,5 +1,5 @@
 import React, { useRef, useEffect, useState, useMemo, useCallback } from 'react';
-import type { TubeEntity, StreamSourceType, AnomalyStatus, LabelMode, CameraConfig } from '../types';
+import type { TubeEntity, StreamSourceType, AnomalyStatus, LabelMode } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { showToast } from '../lib/toast';
 import { useInferenceStore } from '../store/inferenceStore';
@@ -14,7 +14,6 @@ import { VideoUploadCard } from './canvas/VideoUploadCard';
 import { CameraOfflineCard } from './canvas/CameraOfflineCard';
 import { CameraStandbyCard } from './canvas/CameraStandbyCard';
 import { TopToolbar } from './canvas/TopToolbar';
-// import { StatusBar } from './canvas/StatusBar';
 import { ZoomControls } from './canvas/ZoomControls';
 import { DetectionMiniCard } from './canvas/DetectionMiniCard';
 import { DepthHud, type DepthTelemetry, type DepthHoverPoint } from './canvas/DepthHud';
@@ -33,33 +32,27 @@ import { Point, validateRoi } from '../utils/roiUtils';
 
 interface DetectionCanvasProps {
   tubes: TubeEntity[];
-  setTubes?: React.Dispatch<React.SetStateAction<TubeEntity[]>>;
   anomalyStatus: AnomalyStatus;
   feedMode: 'raw' | 'depth' | 'blend' | 'inference';
   onFeedModeChange: (mode: 'raw' | 'depth' | 'blend' | 'inference') => void;
   isRunning: boolean;
   isStarting?: boolean;
   onToggleRunning?: () => void;
-  onStopInference?: () => void;
   onResumeInference?: () => void;
   isStreaming?: boolean;
   onStartStream?: () => void;
   onRequestSwitchMode?: (type: StreamSourceType) => void;
-  fps: number;
   sourceType: StreamSourceType;
   customVideoUrl?: string;
   videoSessionId?: string | null;
-  customVideoName?: string;
   selectedTubeId: string | null;
   onSelectTube: (id: string | null) => void;
   onCustomVideoUploaded?: (videoUrl: string, fileName: string, sessionId?: string, isCameraRecording?: boolean) => void | Promise<void>;
   onClearCustomVideo?: () => void;
   cameraStartingState?: 'idle' | 'waking_camera' | 'waiting_frame' | 'ready';
-  onCameraDeviceChange?: (active: boolean) => void;
   videoDimensions?: { width: number; height: number } | null;
   isCameraConnected?: boolean;
   isDeviceDetected?: boolean;
-  initialUploadFile?: File;
   isBackendConnected?: boolean;
   onRegisterTriggerUpload?: (trigger: () => void) => void;
   lastCameraFrame?: string;
@@ -69,43 +62,32 @@ interface DetectionCanvasProps {
   onRetryConnection?: () => void;
   framesProcessed?: number;
   cameraError?: string | null;
-  cameraTargetFps?: number;
-  recordingFormat?: 'AVI' | 'MP4' | 'FFV1';
-  cameraConfig?: CameraConfig;
-  recordedFile?: File | null;
-  clearRecording?: () => void;
+  onTakeSnapshot?: () => void;
 }
 
 export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   tubes,
-  setTubes,
   anomalyStatus,
   feedMode,
   onFeedModeChange,
   isRunning,
   isStarting,
-  cameraConfig,
   onToggleRunning,
-  onStopInference,
   onResumeInference,
   isStreaming = false,
   onStartStream,
   onRequestSwitchMode,
-  fps,
   sourceType,
   customVideoUrl,
   videoSessionId,
-  customVideoName,
   selectedTubeId,
   onSelectTube,
   onCustomVideoUploaded,
   onClearCustomVideo,
   cameraStartingState = 'ready',
-  onCameraDeviceChange,
   videoDimensions,
   isCameraConnected = false,
   isDeviceDetected = false,
-  initialUploadFile,
   isBackendConnected = true,
   onRegisterTriggerUpload,
   lastCameraFrame,
@@ -114,36 +96,24 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   onCaptureCameraFrame,
   onRetryConnection,
   framesProcessed = 0,
-  cameraTargetFps,
-  recordingFormat = 'MP4',
   cameraError,
-  recordedFile,
-  clearRecording,
+  onTakeSnapshot,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const cameraImgRef = useRef<HTMLImageElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [showHUD, setShowHUD] = useState(true);
   const [hoveredTubeId, setHoveredTubeId] = useState<string | null>(null);
-  const [labelMode, setLabelMode] = useState<LabelMode>(() => {
+  const labelMode: LabelMode = useMemo(() => {
     try {
       const saved = localStorage.getItem('vision_ai_label_mode_v2');
       if (saved === 'compact' || saved === 'pins' || saved === 'hidden') {
         return saved as LabelMode;
       }
     } catch { }
-    return 'hidden'; // Default is always clean 'Boxes' mode (not quadrant)
-  });
-
-  const handleLabelModeChange = (mode: LabelMode) => {
-    setLabelMode(mode);
-    try {
-      localStorage.setItem('vision_ai_label_mode_v2', mode);
-    } catch { }
-  };
+    return 'hidden';
+  }, []);
   const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const [isFirstFrameLoaded, setIsFirstFrameLoaded] = useState<boolean>(false);
   const [streamCacheBuster, setStreamCacheBuster] = useState<number>(Date.now());
@@ -356,8 +326,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
 
   // Hooks
   const { isFullscreen, toggleFullscreen } = useFullscreen(containerRef);
-  const { fittedRect } = useContainerFit(containerRef, canvasRef, videoAspect, videoDimensions, isCameraSource);
-  const { uploadProgress, isSelectingVideo, handleFileInputChange, handleSelectVideoAndStart, handleDragOver, handleDragLeave, handleDrop, isDragOver } = useVideoUpload(fileInputRef, onCustomVideoUploaded, recordedFile, clearRecording, initialUploadFile);
+  const { fittedRect } = useContainerFit(containerRef, videoAspect, videoDimensions, isCameraSource);
+  const { uploadProgress, isSelectingVideo, handleFileInputChange, handleSelectVideoAndStart, handleDragOver, handleDragLeave, handleDrop, isDragOver } = useVideoUpload(fileInputRef, onCustomVideoUploaded);
   // Depth Telemetry & Interactive Hover Probe
   const [depthTelemetry, setDepthTelemetry] = useState<DepthTelemetry | null>(null);
   const [depthHoverPoint, setDepthHoverPoint] = useState<DepthHoverPoint | null>(null);
@@ -723,6 +693,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
             {(videoSessionId || (isCameraSource && isCameraConnected && (isStreaming || isRunning || Boolean(lastCameraFrame)))) ? (
               <img
                 ref={cameraImgRef}
+                data-live-viewport-media="true"
                 crossOrigin="anonymous"
                 src={
                   isCameraSource
@@ -774,6 +745,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
               /* Local MP4 video preview before backend session starts */
               <video
                 ref={videoRef}
+                data-live-viewport-media="true"
                 src={customVideoUrl}
                 className="absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain"
                 loop
@@ -788,8 +760,6 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                 }}
               />
             ) : null}
-
-            <canvas ref={canvasRef} className="absolute inset-0 z-10 h-full w-full pointer-events-none rounded" />
 
             {/* Keep the app's overlay style, using geometry committed with this displayed frame. */}
             {!isOverlayShowing && (isRunning || hasInferenceResult) && (feedMode === 'inference' || feedMode === 'blend') && (
@@ -866,24 +836,14 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
           onFeedModeChange={onFeedModeChange}
           isFullscreen={isFullscreen}
           onToggleFullscreen={toggleFullscreen}
-          showHUD={showHUD}
-          onToggleHUD={() => setShowHUD(!showHUD)}
           backendStatus={backendStats?.status}
           isCameraSource={isCameraSource}
           isVideoSource={isVideoSource}
           anomalyStatus={anomalyStatus}
           isStreaming={isStreaming}
-          isFirstFrameLoaded={isFirstFrameLoaded}
           framesProcessed={effectiveFramesProcessed}
-          onClearCustomVideo={onClearCustomVideo}
-          labelMode={labelMode}
-          onLabelModeChange={handleLabelModeChange}
-          zoom={zoom}
-          onZoomIn={zoomIn}
-          onZoomOut={zoomOut}
-          onResetZoom={resetZoom}
-          onSetZoom={setZoomLevel}
           isRoiActive={isRoiActive}
+          onTakeSnapshot={onTakeSnapshot}
           onToggleRoi={() => {
             setIsRoiActive((prev) => {
               if (!prev) {
@@ -899,17 +859,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         />
       )}
 
-      {/* {!isOverlayShowing && showHUD && !isCameraOffline && (isRunning || isStarting || hasInferenceResult) && (
-        <StatusBar
-          anomalyStatus={anomalyStatus}
-          fps={fps}
-          backendStatus={backendStats?.status}
-          tubes={tubes}
-        />
-      )} */}
-
       {/* Floating Bottom-Left Corner: In DEPTH mode, shows Depth HUD. In INFERENCE mode, shows DetectionMiniCard */}
-      {!isOverlayShowing && showHUD && isMediaActive && !isRoiActive && (
+      {!isOverlayShowing && isMediaActive && !isRoiActive && (
         <div className="absolute bottom-5 left-5 sm:bottom-6 sm:left-6 z-30 pointer-events-auto">
           {feedMode === 'depth' && isCameraSource && isCameraConnected ? (
             <DepthHud
@@ -946,7 +897,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       )}
 
       {/* Floating Bottom-Right Corner Zoom Controls: Always prominent and accessible on canvas */}
-      {!isOverlayShowing && showHUD && isMediaActive && !isRoiActive && (
+      {!isOverlayShowing && isMediaActive && !isRoiActive && (
         <div className="absolute bottom-3.5 right-3.5 sm:bottom-4 sm:right-4 z-30 pointer-events-auto">
           <ZoomControls
             zoom={zoom}

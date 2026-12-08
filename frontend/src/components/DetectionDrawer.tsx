@@ -82,12 +82,7 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
   const isEmptyState = !isSessionActive;
   const isWarming = anomalyStatus.message === 'WARMING';
 
-  // Construct frame numbers and verdict
-  const frameNumber = typeof mlStats.frames_processed === 'number'
-    ? mlStats.frames_processed
-    : (typeof mlStats.frame === 'number' ? mlStats.frame : (metrics.framesProcessed ?? 0));
   const bigger = mlStats.bigger_tube;
-  const smaller = mlStats.smaller_tube;
 
   const telemetryStatusText = useMemo(() => {
     if (isRunning) {
@@ -134,11 +129,6 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
       if (bigger.status === 'NOT_ENOUGH') {
         return 'BIGGER TUBE: need 2 measured tubes';
       }
-      if (smaller) {
-        const bw = getBiggerWidth(bigger);
-        const sw = getBiggerWidth(smaller);
-        return `BIGGER tube: ${bw} | SMALLER tube: ${sw}`;
-      }
       const bw = getBiggerWidth(bigger);
       if (bw) return `BIGGER tube: ${bw}`;
     }
@@ -149,21 +139,18 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
       return `${Math.abs(anomalyStatus.headsCount - anomalyStatus.tailsCount)} Unmatched Tube End(s)`;
     }
     return anomalyStatus.subMessage || 'All tube ends paired & balanced';
-  }, [bigger, smaller, anomalyStatus, tubes.length]);
+  }, [bigger, anomalyStatus, tubes.length]);
 
   // Group tube ends by physical tube identity (Tube 1 = Blue, Tube 2 = White)
   const tubeTelemetry = useMemo(() => {
     const active = tubes.filter(
-      (t) => !(t as any).held && t.status !== 'COASTED' && !t.is_coasting
+      (t) => !t.held && t.status !== 'COASTED'
     );
 
     const findEnd = (color: 'blue' | 'white', role: 'HEAD' | 'TAIL') => {
-      const byColor = active.find(
+      return active.find(
         (t) => String(t.tube_color || '').toLowerCase() === color && t.role === role
       );
-      if (byColor) return byColor;
-      const targetPairId = color === 'blue' ? 1 : 2;
-      return active.find((t) => t.pair_id === targetPairId && t.role === role);
     };
 
     const blueHead = findEnd('blue', 'HEAD');
@@ -172,15 +159,12 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
     const whiteTail = findEnd('white', 'TAIL');
 
     const formatZ = (end?: TubeEntity) => {
-      if (!end || typeof end.z_mm !== 'number' || end.z_mm <= 0) return '-';
+      if (!end || typeof end.z_mm !== 'number') return '-';
       return `${end.z_mm.toFixed(0)}mm`;
     };
 
     const getStatus = (head?: TubeEntity, tail?: TubeEntity) => {
-      if (head?.size && tail?.size && head.size === tail.size) {
-        return head.size === 'SAME' ? 'Same' : head.size;
-      }
-      if (typeof head?.z_mm === 'number' && typeof tail?.z_mm === 'number' && head.z_mm > 0 && tail.z_mm > 0) {
+      if (typeof head?.z_mm === 'number' && typeof tail?.z_mm === 'number') {
         const diff = Math.abs(head.z_mm - tail.z_mm);
         if (diff <= 15) return 'Same';
         return `Δ${diff.toFixed(0)}mm`;
@@ -308,7 +292,11 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
 
               {/* BOTTOM TELEMETRY (EMPTY STATE) */}
               <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-secondary)] px-1 pt-1 border-t border-[var(--border-color)]">
-                <span>Script: head_tail_classification</span>
+                <span>
+                  {mlStats.video_width && mlStats.video_height
+                    ? `${mlStats.video_width}×${mlStats.video_height}`
+                    : 'YOLO11-seg'}
+                </span>
                 <span className={isRunning ? "text-emerald-500 font-bold" : isCompleted ? "text-emerald-600 dark:text-emerald-400 font-semibold" : "text-[var(--text-secondary)] font-medium"}>
                   &bull; {telemetryStatusText}
                 </span>
@@ -348,36 +336,26 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
                 )}
               </div>
 
-              {/* TOP FRAME BANNER (commented out per request) */}
-              {/* <div className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-[var(--bg-card-subtle)] text-[var(--text-primary)] font-mono text-xs border border-[var(--border-color)] shadow-xs">
-                <div className="flex items-center gap-2">
-                  <span className="text-[var(--accent-pond)] font-bold">
-                    Frame {frameNumber}:
-                  </span>
-                  <span className="text-sky-600 dark:text-sky-400 font-bold">
-                    HEADS={anomalyStatus.headsCount}
-                  </span>
-                  <span className="text-indigo-600 dark:text-indigo-400 font-bold">
-                    TAILS={anomalyStatus.tailsCount}
-                  </span>
-                </div>
-              </div> */}
-
               {/* DETECTIONS LIST */}
               <div className="space-y-1.5 rounded-xl bg-[var(--bg-card-subtle)] border border-[var(--border-color)] p-2">
-                <div className="text-[10px] font-mono text-[var(--text-secondary)] uppercase tracking-wider px-1 flex justify-between">
-                  <span>Detections (Index &bull; Class)</span>
-                  <span>Confidence</span>
-                </div>
-                {/* {Object.entries({ ...(mlStats.class_counts || {}), ...(mlStats.tube_counts || {}) }).length > 0 && (
-                  <div className="flex flex-wrap gap-1 px-1" aria-label="Current model class counts">
-                    {Object.entries({ ...(mlStats.class_counts || {}), ...(mlStats.tube_counts || {}) }).map(([name, count]) => (
-                      <span key={name} className="rounded bg-[var(--bg-card)] px-1.5 py-0.5 text-[9px] font-mono text-[var(--text-secondary)] border border-[var(--border-color)]">
-                        {name}: {count}
+                <div className="text-[10px] font-mono text-[var(--text-secondary)] uppercase tracking-wider px-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                  <span>Detections ({tubes.length})</span>
+                  <div className="flex items-center gap-1 text-[9.5px] font-bold">
+                    <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 whitespace-nowrap">
+                      H:{mlStats.heads_count ?? anomalyStatus.headsCount ?? 0}
+                      {typeof mlStats.heads_peak === 'number' && mlStats.heads_peak > 0 ? `/${mlStats.heads_peak}` : ''}
+                    </span>
+                    <span className="px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 whitespace-nowrap">
+                      T:{mlStats.tails_count ?? anomalyStatus.tailsCount ?? 0}
+                      {typeof mlStats.tails_peak === 'number' && mlStats.tails_peak > 0 ? `/${mlStats.tails_peak}` : ''}
+                    </span>
+                    {typeof mlStats.tubes_count === 'number' && (
+                      <span className="px-1.5 py-0.2 rounded bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--border-color)] whitespace-nowrap">
+                        Tubes:{mlStats.tubes_count}
                       </span>
-                    ))}
+                    )}
                   </div>
-                )} */}
+                </div>
 
                 <div
                   className={`flex flex-col gap-1 justify-start pr-0.5 transition-all duration-200 ${
@@ -394,8 +372,15 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
                     tubes.map((d, idx) => {
                       const isHead = d.role === 'HEAD';
                       const isSelected = selectedTubeId != null && String(d.id) === String(selectedTubeId);
-                      const widthVal = Number(d.width_px ?? d.width_mm ?? 0);
-                      const isCheck = d.status && d.status !== 'OK';
+                      const tooltipParts = [
+                        d.class || d.role,
+                        d.width_source ? `width:${d.width_source}` : null,
+                        d.depth_source ? `depth:${d.depth_source}` : null,
+                        Array.isArray(d.xyz_m) && d.xyz_m.length === 3
+                          ? `xyz:${d.xyz_m.map((v) => Number(v).toFixed(3)).join(',')}m`
+                          : null,
+                        d.held ? 'held' : null,
+                      ].filter(Boolean);
 
                       return (
                         <div
@@ -403,6 +388,7 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
                           onClick={() => onSelectTube?.(isSelected ? null : String(d.id))}
                           role="button"
                           tabIndex={0}
+                          title={tooltipParts.join(' • ')}
                           className={`flex items-center justify-between px-2 py-1 rounded-lg font-mono text-xs border border-[var(--border-color)] bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs transition-all cursor-pointer shrink-0 ${isSelected ? 'ring-2 ring-[var(--accent-pond)] shadow-sm' : 'hover:border-[var(--accent-pond)]'
                             }`}
                         >
@@ -457,7 +443,7 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
                                 </strong>
                               )}
                             </span>
-                            {typeof d.z_mm === 'number' && d.z_mm > 0 && (
+                            {typeof d.z_mm === 'number' && (
                               <span className="font-mono text-[9.5px] font-bold px-1.5 py-0.5 rounded border leading-none whitespace-nowrap text-cyan-900 dark:text-cyan-300 bg-cyan-100/90 dark:bg-cyan-950/60 border-cyan-300 dark:border-cyan-500/40" title={`Distance Z: ${d.z_mm} mm`}>
                                 z:{d.z_mm.toFixed(0)}mm
                               </span>
@@ -483,45 +469,6 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
                               </span>
                             ) : null}
                           </div>
-
-                          {/* COMMENTED OUT: width and unpaired / pair tags
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[11px] text-[var(--text-secondary)]">
-                            width=
-                          </span>
-                          <span className="font-black text-sm text-[var(--text-primary)] min-w-[50px] text-right">
-                            {widthVal > 0 ? `${widthVal.toFixed(1)}px` : '--'}
-                          </span>
-                          {d.size === 'SAME' && (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-600 text-white shadow-2xs">
-                              SAME
-                            </span>
-                          )}
-                          {d.size === 'SMALLER' && (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-black bg-yellow-400 text-slate-950 shadow-2xs">
-                              SMALLER
-                            </span>
-                          )}
-                          {d.size === 'BIGGER' && (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-600 text-white shadow-2xs">
-                              BIGGER
-                            </span>
-                          )}
-                          {isCheck ? (
-                            <span className="px-1.5 py-0.5 rounded text-[9px] bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-medium max-w-[120px] truncate" title={d.status}>
-                              {d.status}
-                            </span>
-                          ) : d.pair_id != null ? (
-                            <span className="px-1.5 py-0.5 rounded text-[9.5px] bg-slate-200 dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 font-semibold">
-                              tube#{d.pair_id}
-                            </span>
-                          ) : (
-                            <span className="px-1.5 py-0.5 rounded text-[9.5px] bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-medium">
-                              unpaired
-                            </span>
-                          )}
-                        </div>
-                        */}
                         </div>
                       );
                     })
@@ -590,7 +537,19 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
 
               {/* BOTTOM TELEMETRY */}
               <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-secondary)] px-1 pt-0.5">
-                <span>Script: head_tail_classification</span>
+                <span title={typeof mlStats.model_fps === 'number' ? `Model FPS: ${mlStats.model_fps.toFixed(1)}` : undefined}>
+                  {typeof mlStats.frame_time_ms === 'number'
+                    ? `${mlStats.frame_time_ms.toFixed(1)}ms`
+                    : typeof latencyMs === 'number'
+                      ? `${Number(latencyMs).toFixed(1)}ms`
+                      : 'YOLO11-seg'}
+                  {typeof mlStats.model_fps === 'number' && mlStats.model_fps > 0
+                    ? ` (${mlStats.model_fps.toFixed(1)} mFPS)`
+                    : ''}
+                  {mlStats.video_width && mlStats.video_height
+                    ? ` • ${mlStats.video_width}×${mlStats.video_height}`
+                    : ''}
+                </span>
                 <span className={isRunning ? "text-emerald-500 font-bold" : isCompleted ? "text-emerald-600 dark:text-emerald-400 font-semibold" : "text-[var(--text-secondary)] font-medium"}>
                   &bull; {telemetryStatusText}
                 </span>

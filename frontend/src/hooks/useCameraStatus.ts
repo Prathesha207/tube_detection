@@ -232,24 +232,6 @@ export function useCameraStatus(
     }
   };
 
-  const stopCameraStream = async (
-    _isRunning?: boolean,
-    setTubes?: (tubes: any[]) => void,
-    setIsRunning?: (r: boolean) => void
-  ) => {
-    try { await cameraService.stopLiveInference(); } catch { /* stream can still stop */ }
-    setIsRunning?.(false);
-    setTubes?.([]);
-    try {
-      await cameraService.stopStream();
-      setIsStreaming(false);
-      showToast('info', 'Camera stream stopped');
-      addLog('Camera stream stopped • Ready for fresh stream.', 'info');
-    } catch {
-      showToast('error', 'Unable to stop camera stream');
-    }
-  };
-
   return {
     cameraConfig,
     setCameraConfig,
@@ -265,7 +247,6 @@ export function useCameraStatus(
     setIsStreaming,
     effectiveCameraConfig,
     startCameraStream,
-    stopCameraStream,
     cameraError,
     setCameraError
   };

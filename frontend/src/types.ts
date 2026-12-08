@@ -5,7 +5,7 @@ export type StreamSourceType = 'sample-pond' | 'oak-camera' | 'uploaded-video' |
 export type TubeRole = 'HEAD' | 'TAIL' | string;
 export type TubeSize = 'BIGGER' | 'SMALLER' | 'SAME' | null;
 
-// Native detection record emitted by head_tail_analyzer.
+// Native detection record emitted by head_tail_analyzer v4.0.5.
 export interface TubeDetection {
   id: number;
   displayId?: string | number;
@@ -13,11 +13,15 @@ export interface TubeDetection {
   conf?: number;
   class?: string;
   class_now?: string;
+  class_share?: number;
   tube_color?: 'white' | 'blue' | string | null;
   color_from?: string | null;
   sat?: number | null;
+  sat_now?: number | null;
   polygon?: [number, number][] | null;
+  center?: [number, number];
   status?: string;
+  held?: boolean;
   bbox?: [number, number, number, number]; // [x, y, width, height] px, top-left origin
   width_px?: number | null;
   width_mm?: number | null;
@@ -25,16 +29,12 @@ export interface TubeDetection {
   z_m?: number | null;
   z_mm?: number | null;
   xyz_m?: [number, number, number] | null;
+  xyz_now_m?: [number, number, number] | null;
   depth_source?: string | null;
   width_now_px?: number | null;
   width_spread_px?: number | null;
   width_source?: string | null;
   size?: TubeSize;
-  pair_id?: number | null; // ends sharing a pair_id = the same tube
-  opaque?: boolean | null;
-  colour?: { saturation: number; hue: number | null; coloured: boolean } | null;
-  is_coasting?: boolean;
-  missed_frames?: number;
   ratio?: number | null;
 }
 
@@ -46,16 +46,24 @@ export interface TubeWrapper {
 }
 
 export interface TubeTrace {
+  status?: 'OK' | 'SHORT' | string;
   tube_id?: number | null;
   tube_index?: number;
   tube_class?: string;
   tube_color?: string;
   held?: boolean;
-  side?: 'left' | 'right' | 'top' | 'bottom' | string;
-  path?: [number, number][];
-  path_xyz?: ([number, number, number] | null)[];
+  side?: 'left' | 'right' | 'up' | 'down' | string;
+  trace_px?: number;
+  reached_px?: number;
+  start_px?: [number, number];
+  end_px?: [number, number];
+  start_xyz_m?: [number, number, number] | null;
+  start_depth_source?: string | null;
   end_xyz_m?: [number, number, number] | null;
   end_xyz_now_m?: [number, number, number] | null;
+  end_depth_source?: string | null;
+  path?: [number, number][];
+  path_xyz?: { along_px: number; px: [number, number]; xyz_m: [number, number, number] | null }[] | null;
 }
 
 export interface TubeMask {
@@ -73,59 +81,24 @@ export interface TubeMask {
   polygons?: [number, number][][];
 }
 
-export interface TubeFrameResult {
-  frame: number;
-  heads_count: number;
-  tails_count: number;
-  detections: TubeDetection[];
-  tubes?: TubeMask[];
-  tubes_count?: number;
-  tube_counts?: Record<string, number>;
-  tubes_total?: number;
-  tube_totals?: Record<string, number>;
-  class_counts?: Record<string, number>;
-  class_totals?: Record<string, number>;
-  bigger_tube: TubeDetection | null;
-  smaller_tube: TubeDetection | null;
-  wrapper?: TubeWrapper | null;
-  traces?: TubeTrace[] | null;
-  trace_px?: number | null;
-  time_s?: number | null;
-}
-
-export interface MLFrameDetection {
-  index: string | number;
-  type: string;
-  widthPx: number;
-  sizeTag?: string | null;
-  tubeTag?: string | null;
-}
-
-export interface MLFrameOutput {
-  frameNumber: number;
-  headsCount: number;
-  tailsCount: number;
-  timestamp: string;
-  verdict: string;
-  detections: MLFrameDetection[];
-}
-
-
-
 // Canvas geometry is normalized for display in the frontend mapper. Detection
 // measurements and confidence come from the native wheel fields above.
 export interface TubeEntity {
   id: string;
   displayId?: string | number;
   role: TubeRole; // 'HEAD' | 'TAIL'
-  class?: string; // Classification category from model
+  class?: string;
+  class_now?: string;
+  class_share?: number;
   tube_color?: 'white' | 'blue' | string | null;
   color_from?: string | null;
+  sat?: number | null;
+  sat_now?: number | null;
   polygon?: [number, number][] | null;
-  label?: string; // Human-friendly display label (e.g. 'Head End', 'Tail End')
-  species?: string; // Optional alias for backward compatibility
+  center?: [number, number];
+  label?: string;
   status?: string;
-  is_coasting?: boolean;
+  held?: boolean;
   confidence?: number;
   x: number; // percentage 0 - 100
   y: number; // percentage 0 - 100
@@ -137,14 +110,12 @@ export interface TubeEntity {
   z_m?: number | null;
   z_mm?: number | null;
   xyz_m?: [number, number, number] | null;
+  xyz_now_m?: [number, number, number] | null;
   depth_source?: string | null;
   width_now_px?: number | null;
   width_spread_px?: number | null;
   width_source?: string | null;
   size?: TubeSize;
-  pair_id?: number | null;
-  opaque?: boolean | null;
-  colour?: { saturation: number; hue: number | null; coloured: boolean } | null;
 }
 
 // Anomaly types map 1:1 onto signals the tube ML actually emits — nothing here
@@ -188,13 +159,6 @@ export interface CameraConfig {
   connected: boolean;
   connectionQuality?: 'Excellent' | 'Good' | 'Fair' | 'Poor';
   ipAddress: string;
-}
-
-export interface ProcessStep {
-  id: string;
-  label: string;
-  status: 'completed' | 'active' | 'pending' | 'error';
-  timestamp?: string;
 }
 
 export interface LogEntry {

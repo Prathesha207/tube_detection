@@ -83,7 +83,6 @@ class RecordingSession:
         root_path: str | None = None,
         recording_format: str = "MP4",
         camera_settings: dict | None = None,
-        **kwargs: Any,
     ):
         now = datetime.now()
         if not root_path:
@@ -145,13 +144,10 @@ class RecordingSession:
         self._first_cam_ts_sec: float | None = None
         self._first_cam_offset_ms: int = 0
         self._frames_written: int = 0
-        self._dropped_frames: int = 0
         self._camera_frames_missing: int = 0
         self._last_seq_num: int | None = None
         self._last_backlog_log: float = 0.0
-        self._last_frame_payload: Any = None
         self._last_pts_ms: int = -1
-        self._last_encoded_pts: int = -1
         self._last_mux_dts: int = -1
         self._capture_packets_pending: int = 0
         self.container: Any = None
@@ -302,7 +298,7 @@ class RecordingSession:
         try:
             while self.is_running or not self.frame_queue.empty():
                 try:
-                    payload, pts_ms = self.frame_queue.get(timeout=0.5)
+                    payload, _ = self.frame_queue.get(timeout=0.5)
                 except queue.Empty:
                     continue
 
@@ -341,7 +337,7 @@ class RecordingSession:
                     self.container.close()
                     logger.info(
                         f"[RECORD] Closed — {self._frames_written} frames "
-                        f"(dropped={self._dropped_frames}, missing_cam={self._camera_frames_missing}) → {self.video_path}"
+                        f"(missing_cam={self._camera_frames_missing}) → {self.video_path}"
                     )
                 except Exception as e:
                     logger.error(f"[RECORD] Container close error: {e}")
@@ -371,7 +367,6 @@ class RecordingSession:
         return pts_ms
 
     def _enqueue_payload(self, payload, pts_ms: int) -> None:
-        self._last_frame_payload = payload
         self.frame_queue.put_nowait((payload, pts_ms))
         backlog = self.frame_queue.qsize()
         now = time.monotonic()
@@ -446,7 +441,6 @@ class RecordingSession:
             "filename": self.filename,
             "duration": round(duration, 2),
             "frames_written": self._frames_written,
-            "dropped_frames": self._dropped_frames,
             "camera_frames_missing": self._camera_frames_missing,
             "format": self.fmt,
             "codec": self.codec_name,
@@ -488,7 +482,6 @@ def start_recording(
     root_path: str | None = None,
     recording_format: str = "MP4",
     camera_settings: dict | None = None,
-    **kwargs: Any,
 ) -> str:
     logger.info(f"[RECORD] Creating session: {session_id} | format={recording_format} @ {fps}fps")
     if session_id in active_recordings:
@@ -497,7 +490,7 @@ def start_recording(
 
     root_path = _resolve_recording_path(root_path)
     session = RecordingSession(
-        session_id, width, height, fps, root_path, recording_format, camera_settings, **kwargs
+        session_id, width, height, fps, root_path, recording_format, camera_settings
     )
 
     if not session.is_running:
@@ -510,12 +503,6 @@ def start_recording(
 
     active_recordings[session_id] = session
     return session.video_path
-
-
-def write_frame(session_id: str, frame) -> None:
-    session = active_recordings.get(session_id)
-    if session:
-        session.add_frame(frame)
 
 
 def stop_recording(session_id: str) -> dict:

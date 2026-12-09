@@ -32,6 +32,7 @@ import base64
 import json
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -121,6 +122,18 @@ def _write_bytes(path: str, data: bytes) -> None:
             f.write(data)
     except Exception:
         pass
+
+
+def _make_session_id(original_filename: Optional[str], existing_sessions: Dict[str, Any]) -> str:
+    """Create a readable, URL- and filesystem-safe folder/session name (<clip>_<HH-MM-SS>)."""
+    stem = os.path.splitext(os.path.basename(original_filename))[0] if original_filename else "video"
+    clean = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("_-")[:48] or "video"
+    stamp = time.strftime("%H-%M-%S")
+    candidate = f"{clean}_{stamp}"
+    out_dir = _output_base_dir()
+    if candidate in existing_sessions or os.path.exists(os.path.join(out_dir, candidate)):
+        candidate = f"{candidate}_{uuid.uuid4().hex[:4]}"
+    return candidate
 
 
 def _output_video_name(original_filename: Optional[str], session_id: str) -> str:
@@ -226,7 +239,7 @@ class VideoInferenceService:
             return session_id
         self.stop_all_sessions()
 
-        session_id = session_id or str(uuid.uuid4())
+        session_id = session_id or _make_session_id(original_filename, self.sessions)
         session = {
             "status": "queued",
             "queue": asyncio.Queue(maxsize=2),
@@ -238,6 +251,7 @@ class VideoInferenceService:
             "stats": new_stats(session_id=session_id, original_filename=original_filename,
                                total_frames=0, progress=0.0),
             "stop_event": threading.Event(),
+            "pause_event": threading.Event(),
             "run_seq": 0,
             "temp_file": None,
             "trace_px": get_config_trace_px(),
@@ -296,6 +310,8 @@ class VideoInferenceService:
         if not session:
             return
         session["stop_event"].set()
+        if "pause_event" in session:
+            session["pause_event"].clear()
         session["status"] = "stopped"
         session["stats"]["status"] = "stopped"
         session["stats"]["detections"] = []
@@ -353,9 +369,12 @@ class VideoInferenceService:
         elif session.get("trace_px") is None:
             session["trace_px"] = get_config_trace_px()
         session["stop_event"].set()                       # ends the previous run's loop
+        if "pause_event" in session:
+            session["pause_event"].clear()
         _put_latest(session["queue"], None)               # ends the previous run's stream
         session["queue"] = asyncio.Queue(maxsize=2)
         session["stop_event"] = threading.Event()
+        session["pause_event"] = threading.Event()
         session["last_frame_bytes"] = None
         session["last_frame_b64"] = None
         # Preserve user ROI across runs; only clear ROI when user explicitly resets it
@@ -369,6 +388,27 @@ class VideoInferenceService:
             "video_height": session["stats"].get("video_height", 0),
         })
         return session["run_seq"]
+
+    def pause_session(self, session_id: str) -> bool:
+        with self._sessions_lock:
+            session = self.sessions.get(session_id)
+            if not session or session["stop_event"].is_set() or not session.get("is_task_active", False):
+                return False
+            session.setdefault("pause_event", threading.Event()).set()
+            session["status"] = "paused"
+            session["stats"]["status"] = "paused"
+            return True
+
+    def resume_session(self, session_id: str) -> bool:
+        with self._sessions_lock:
+            session = self.sessions.get(session_id)
+            if not session or session["stop_event"].is_set() or not session.get("is_task_active", False):
+                return False
+            if "pause_event" in session:
+                session["pause_event"].clear()
+            session["status"] = "processing"
+            session["stats"]["status"] = "processing"
+            return True
 
     def _is_current_run(self, session_id: str, run_seq: int) -> bool:
         session = self.sessions.get(session_id)
@@ -403,6 +443,7 @@ class VideoInferenceService:
         # Captured now: start_run() replaces these for the NEXT run, and this run must keep
         # using (and finishing) its own.
         stop_event = session["stop_event"]
+        pause_event = session.setdefault("pause_event", threading.Event())
         frame_queue = session["queue"]
         stats = session["stats"]
 
@@ -511,6 +552,10 @@ class VideoInferenceService:
             processed = 0
 
             while not stop_event.is_set():
+                while pause_event.is_set() and not stop_event.is_set():
+                    time.sleep(0.05)
+                if stop_event.is_set() or not self._is_current_run(session_id, run_seq):
+                    break
                 ok, frame = cap.read()
                 if not self._is_current_run(session_id, run_seq):
                     break

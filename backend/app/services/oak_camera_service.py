@@ -152,6 +152,7 @@ class OakCameraService:
         self._inference_thread: threading.Thread | None = None
         self._inference_watchdog_thread: threading.Thread | None = None
         self._inference_stop = threading.Event()
+        self._inference_paused = threading.Event()
         self._inference_result_queue: asyncio.Queue | None = None
         self._inference_subscribers: set[asyncio.Queue] = set()
         self._inference_loop: asyncio.AbstractEventLoop | None = None
@@ -969,10 +970,15 @@ class OakCameraService:
                     try:
                         out = subprocess.check_output(
                             ["nvidia-smi", "--query-gpu=utilization.gpu",
-                            "--format=csv,noheader,nounits"],
+                             "--format=csv,noheader,nounits"],
                             timeout=1,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         )
                         self._gpu_usage = float(out.decode().strip().split("\n")[0])
+                    except FileNotFoundError:
+                        self._gpu_usage = -1.0
+                        break
                     except Exception:
                         self._gpu_usage = -1.0
                 self._gpu_sampler_stop.wait(timeout=2.0)   # sleep 2s between polls
@@ -1060,11 +1066,6 @@ class OakCameraService:
             self._convert_stop.set()
             self._record_stop.set()
             self._depth_stop.set()
-            self._sync_stop.set()
-
-            if self._sync_thread and self._sync_thread.is_alive():
-                self._sync_thread.join(timeout=2.0)
-            self._sync_thread = None
 
             # Join converter and recording converter first — they consume from queues
             if self._convert_thread and self._convert_thread.is_alive():
@@ -2001,6 +2002,13 @@ class OakCameraService:
 
         try:
             while not self._inference_stop.is_set():
+                if self._inference_paused.is_set():
+                    while self._inference_paused.is_set() and not self._inference_stop.is_set():
+                        time.sleep(0.05)
+                    fps_counter = 0
+                    fps_window_start = time.time()
+                    last_seen_seq = -1
+                    continue
 
                 # ── Frame acquisition ──────────────────────────────────────────
                 depth_frame = None
@@ -2172,6 +2180,8 @@ class OakCameraService:
 
                 # Synchronized source frame: frontend overlays use the detections/masks from this
                 # exact RGB/depth pair while retaining their own drawing style.
+                if self._inference_paused.is_set() or self._inference_stop.is_set():
+                    continue
                 result["_raw_frame"] = frame
 
                 # ── Push result to WebSocket ──────────────────────────────────
@@ -2527,16 +2537,14 @@ class OakCameraService:
                 msg = "Pipeline not started"
                 _push_error(msg)
                 return {"status": "error", "message": msg}
-            # Check if ANY capture thread is alive (Sync mode uses _sync_thread, fallback uses _hires_thread)
-            sync_alive = self._sync_thread and self._sync_thread.is_alive()
-            hires_alive = self._hires_thread and self._hires_thread.is_alive()
-            if not sync_alive and not hires_alive:
+            if not (self._hires_thread and self._hires_thread.is_alive()):
                 logger.info("[INFERENCE] Capture threads not running — starting now")
                 self._start_capture_threads()
                 self._enforce_fixed_controls()
             self._is_streaming = True
 
         self._inference_stop.clear()
+        self._inference_paused.clear()
         self._inference_thread = threading.Thread(
             target=self._inference_worker,
             args=(session_id,),
@@ -2562,9 +2570,24 @@ class OakCameraService:
             "total_videos": self._total_videos if offline else 1,
         }
 
+    def pause_inference(self) -> dict:
+        if not (self._inference_thread and self._inference_thread.is_alive()) or self._inference_stop.is_set():
+            return {"status": "not_running"}
+        self._inference_paused.set()
+        logger.info("[INFERENCE] Paused (stream and tracks preserved)")
+        return {"status": "paused"}
+
+    def resume_inference(self) -> dict:
+        if not (self._inference_thread and self._inference_thread.is_alive()) or self._inference_stop.is_set():
+            return {"status": "not_running"}
+        self._inference_paused.clear()
+        logger.info("[INFERENCE] Resumed")
+        return {"status": "resumed"}
+
     def stop_inference(self) -> dict:
         logger.info("[INFERENCE] Stopping...")
         self._inference_stop.set()
+        self._inference_paused.clear()
         
         # Stop offline feed thread immediately so it stops queueing frames
         if self._offline_thread and self._offline_thread.is_alive():

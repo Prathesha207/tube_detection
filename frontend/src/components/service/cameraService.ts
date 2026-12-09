@@ -99,6 +99,16 @@ export const cameraService = {
     return res.data;
   },
 
+  async pauseLiveInference() {
+    const res = await api.post("/oak/inference/pause");
+    return res.data;
+  },
+
+  async resumeLiveInference() {
+    const res = await api.post("/oak/inference/resume");
+    return res.data;
+  },
+
   async health() {
     const res = await api.get("/oak/health");
     return res.data;

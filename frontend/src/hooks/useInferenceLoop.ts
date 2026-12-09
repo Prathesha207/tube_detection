@@ -1,5 +1,4 @@
-import { useEffect } from 'react';
-import { flushSync } from 'react-dom';
+import { useEffect, useState } from 'react';
 import type { StreamSourceType, LogEntry, TubeEntity } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
@@ -10,17 +9,6 @@ const frameGeometry = (data: any) => ({
   tubes: Array.isArray(data?.tubes) ? data.tubes : [],
   wrapper: data?.wrapper ?? null,
   traces: Array.isArray(data?.traces) ? data.traces : [],
-});
-
-const emptyStallStats = () => ({
-  ...frameGeometry({}),
-  heads_count: 0,
-  tails_count: 0,
-  heads_visible: 0,
-  tails_visible: 0,
-  class_counts: {},
-  tube_counts: {},
-  bigger_tube: null,
 });
 
 export function useInferenceLoop({
@@ -66,6 +54,8 @@ export function useInferenceLoop({
   setLastCameraFrame?: (frame: string) => void;
   setLastVideoFrame?: (frame: string) => void;
 }) {
+  const [isPaused, setIsPaused] = useState(false);
+
   useEffect(() => {
     if (!isRunning) return;
 
@@ -86,41 +76,24 @@ export function useInferenceLoop({
       let ws: WebSocket | null = null;
       let isMounted = true;
       let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-      let stallTimer: ReturnType<typeof setTimeout> | null = null;
-      let renderSeq = 0;
+      let latestPayload: any = null;
+      let isProcessingFrame = false;
 
-      const connectWs = () => {
-        if (!isMounted) return;
-        const wsUrl = getApiBaseUrl().replace('http', 'ws') + '/oak/inference/ws/live';
-        ws = new WebSocket(wsUrl);
-        ws.onmessage = async (event) => {
-          try {
-            const data = JSON.parse(event.data);
-            if (!isMounted) return;
-
-            if (stallTimer) clearTimeout(stallTimer);
-            stallTimer = setTimeout(() => {
-              if (isMounted) {
-                renderSeq += 1; // invalidate any frame decode that began before the stall
-                flushSync(() => {
-                  setTubes([]);
-                  useInferenceStore.getState().setStats(emptyStallStats());
-                });
-              }
-            }, 700);
+      const drainLatestFrame = async () => {
+        if (isProcessingFrame) return;
+        isProcessingFrame = true;
+        try {
+          while (isMounted && latestPayload) {
+            const data = latestPayload;
+            latestPayload = null;
 
             const statusLower = String(data.status || '').toLowerCase();
             const isError = statusLower === 'error';
             if (data.status === 'stopped' || data.done || isError) {
-              renderSeq += 1;
-              flushSync(() => {
-                setTubes([]);
-                useInferenceStore.getState().setStats({ ...data, ...frameGeometry({}) });
-              });
-              if (stallTimer) clearTimeout(stallTimer);
+              setTubes([]);
+              useInferenceStore.getState().setStats({ ...data, ...frameGeometry({}) });
               setIsRunning(false);
               if (isError) {
-                setTubes([]);
                 const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Camera inference stopped on error';
                 showToast('error', `Inference error: ${errDetail}`);
                 addLog(`Inference stopped on error: ${errDetail}`, 'error');
@@ -128,52 +101,59 @@ export function useInferenceLoop({
               return;
             }
 
-            if (data.status !== 'queued' && data.status !== 'idle') {
-              const count = data.frames_processed ?? data.frame_seq ?? 0;
-
-              const incomingTubes = mapDetectionsToTubes(data);
-              const thisSeq = ++renderSeq;
-
-              // Decode the exact analyzed frame before applying its detections for zero-lag lockstep sync.
-              const isValidFrame = typeof data.frame === 'string' && data.frame.startsWith('data:image');
-              if (isValidFrame && setLastCameraFrame) {
-                const img = new Image();
-                img.src = data.frame;
-                if (img.decode) {
-                  try {
-                    await img.decode();
-                  } catch (_) {
-                    return;
-                  }
-                }
-                if (!isMounted || thisSeq < renderSeq) return;
-
-                flushSync(() => {
-                  setLastCameraFrame(data.frame);
-                  setTubes(incomingTubes);
-                  setFps(data.metrics?.fps || data.fps || 0);
-                  setFramesProcessed(count);
-                  if (data.video_width && data.video_height) {
-                    setVideoDimensions({ width: data.video_width, height: data.video_height });
-                  }
-                  useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
-                });
-              } else if (isMounted && thisSeq >= renderSeq) {
-                flushSync(() => {
-                  setTubes(incomingTubes);
-                  setFps(data.metrics?.fps || data.fps || 0);
-                  setFramesProcessed(count);
-                  if (data.video_width && data.video_height) {
-                    setVideoDimensions({ width: data.video_width, height: data.video_height });
-                  }
-                  useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
-                });
-              }
+            if (data.status === 'queued' || data.status === 'idle') {
+              continue;
             }
-          } catch (e) { }
+
+            const count = data.frames_processed ?? data.frame_seq ?? 0;
+            const incomingTubes = mapDetectionsToTubes(data);
+            const isValidFrame = typeof data.frame === 'string' && data.frame.startsWith('data:image');
+
+            if (isValidFrame && setLastCameraFrame) {
+              const img = new Image();
+              img.src = data.frame;
+              if (img.decode) {
+                try {
+                  await img.decode();
+                } catch {
+                  continue;
+                }
+              }
+              if (!isMounted) return;
+              // Skip committing an older frame if a newer WebSocket frame arrived during decode
+              if (latestPayload && !latestPayload.done && String(latestPayload.status || '').toLowerCase() !== 'error') {
+                continue;
+              }
+              setLastCameraFrame(data.frame);
+            }
+
+            if (!isMounted) return;
+            setTubes(incomingTubes);
+            setFps(data.metrics?.fps || data.fps || 0);
+            setFramesProcessed(count);
+            if (data.video_width && data.video_height) {
+              setVideoDimensions({ width: data.video_width, height: data.video_height });
+            }
+            useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
+          }
+        } finally {
+          isProcessingFrame = false;
+        }
+      };
+
+      const connectWs = () => {
+        if (!isMounted) return;
+        const wsUrl = getApiBaseUrl().replace('http', 'ws') + '/oak/inference/ws/live';
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            if (!isMounted) return;
+            latestPayload = data;
+            void drainLatestFrame();
+          } catch { }
         };
         ws.onclose = () => {
-          if (stallTimer) clearTimeout(stallTimer);
           if (isMounted) {
             reconnectTimer = setTimeout(connectWs, 2000);
           }
@@ -182,7 +162,7 @@ export function useInferenceLoop({
       connectWs();
       return () => {
         isMounted = false;
-        if (stallTimer) clearTimeout(stallTimer);
+        latestPayload = null;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         if (ws) ws.close();
         clearInterval(uptimeTimer);
@@ -223,10 +203,8 @@ export function useInferenceLoop({
 
         if (data.status === 'error' || data.status === 'stopped' || data.done) {
           videoRenderSeq += 1;
-          flushSync(() => {
-            setTubes([]);
-            useInferenceStore.getState().setStats({ ...data, ...frameGeometry({}) });
-          });
+          setTubes([]);
+          useInferenceStore.getState().setStats({ ...data, ...frameGeometry({}) });
           setIsRunning(false);
           if (data.status === 'error') {
             const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Video inference failed';
@@ -251,39 +229,33 @@ export function useInferenceLoop({
               if (img.decode) {
                 img.decode().then(() => {
                   if (isMounted && thisSeq >= videoRenderSeq) {
-                    flushSync(() => {
-                      setLastVideoFrame(data.frame);
-                      setTubes(incomingTubes);
-                      setFps(data.fps || 0);
-                      setFramesProcessed(currentFrame);
-                      if (data.video_width && data.video_height) {
-                        setVideoDimensions({ width: data.video_width, height: data.video_height });
-                      }
-                      useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
-                    });
+                    setLastVideoFrame(data.frame);
+                    setTubes(incomingTubes);
+                    setFps(data.fps || 0);
+                    setFramesProcessed(currentFrame);
+                    if (data.video_width && data.video_height) {
+                      setVideoDimensions({ width: data.video_width, height: data.video_height });
+                    }
+                    useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
                   }
                 }).catch(() => {
                   // A frame that failed to decode must not advance its geometry or counters.
                   if (isMounted && thisSeq === videoRenderSeq) lastRenderedFrameSeq = -1;
                 });
               } else {
-                flushSync(() => {
-                  setLastVideoFrame(data.frame);
-                  setTubes(incomingTubes);
-                  setFps(data.fps || 0);
-                  setFramesProcessed(currentFrame);
-                  if (data.video_width && data.video_height) {
-                    setVideoDimensions({ width: data.video_width, height: data.video_height });
-                  }
-                  useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
-                });
+                setLastVideoFrame(data.frame);
+                setTubes(incomingTubes);
+                setFps(data.fps || 0);
+                setFramesProcessed(currentFrame);
+                if (data.video_width && data.video_height) {
+                  setVideoDimensions({ width: data.video_width, height: data.video_height });
+                }
+                useInferenceStore.getState().setStats({ ...data, ...frameGeometry(data) });
               }
             }
           } else {
-            flushSync(() => {
-              setTubes([]);
-              useInferenceStore.getState().setStats({ ...data, ...frameGeometry({}) });
-            });
+            setTubes([]);
+            useInferenceStore.getState().setStats({ ...data, ...frameGeometry({}) });
           }
 
           if (data.status === 'completed') {
@@ -332,51 +304,83 @@ export function useInferenceLoop({
     const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
 
     if (isRunning) {
+      // Pause: freeze current frame, detections, tracks, and video/camera position
       setIsRunning(false);
-      setTubes([]);
-      useInferenceStore.getState().resetStats();
+      setIsPaused(true);
+      useInferenceStore.getState().setStats({ status: 'paused' });
+      showToast('info', 'Inference paused. Press Space or click Resume.');
+      addLog('Inference paused • Model evaluation suspended (tracks & position kept).', 'info');
+
+      if (isCameraMode) {
+        try { await cameraService.pauseLiveInference(); } catch (e) { }
+      } else if (videoSessionId) {
+        try {
+          await fetch(`${getApiBaseUrl()}/video/pause/${videoSessionId}`, { method: 'POST' });
+        } catch (e) { }
+      }
+      return;
+    }
+
+    if (isPaused) {
+      await handleResumeInference(startVideoInference);
+      return;
+    }
+
+    if (isCameraMode) {
+      setIsStarting(true);
+      await startCameraPipeline();
+      setIsStarting(false);
+    } else {
       setFramesProcessed(0);
       setFps(0);
       setUptimeSeconds(0);
-      showToast('info', 'Inference paused. Click Resume or Start.');
-      addLog('Inference paused • Model evaluation temporarily suspended.', 'info');
-
-      if (isCameraMode) {
-        try { await cameraService.stopLiveInference(); } catch (e) { }
-        try { await cameraService.stopStream?.(); } catch (e) { }
-        setCameraIsStreaming?.(false);
-      }
-      if (!isCameraMode && videoSessionId) {
-        try {
-          await fetch(`${getApiBaseUrl()}/video/stop/${videoSessionId}`, { method: 'POST' });
-        } catch (e) { }
-      }
-    } else {
-      if (isCameraMode) {
-        setIsStarting(true);
-        await startCameraPipeline();
-        setIsStarting(false);
-      } else {
-        setFramesProcessed(0);
-        setFps(0);
-        setUptimeSeconds(0);
-        setTubes([]);
-        useInferenceStore.getState().resetStats();
-        await startVideoInference();
-      }
+      setTubes([]);
+      useInferenceStore.getState().resetStats();
+      await startVideoInference();
     }
   };
 
-  const handleResumeInference = (startVideoInference: (customSessionId?: string) => Promise<void>) => {
+  const handleResumeInference = async (startVideoInference: (customSessionId?: string) => Promise<void>) => {
     const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
 
-    if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {
+    if (isPaused && !isCameraMode && videoSessionId) {
+      try {
+        const res = await fetch(`${getApiBaseUrl()}/video/resume/${videoSessionId}`, { method: 'POST' });
+        const payload = res.ok ? await res.json().catch(() => null) : null;
+        if (payload?.status === 'processing') {
+          setIsPaused(false);
+          useInferenceStore.getState().setStats({ status: 'processing' });
+          setIsRunning(true);
+          showToast('success', 'Video inference resumed');
+          addLog('Video inference resumed from paused frame.', 'success');
+          return;
+        }
+      } catch (e) { }
+    }
+
+    if (isPaused && isCameraMode) {
+      try {
+        const payload = await cameraService.resumeLiveInference();
+        if (payload?.status === 'resumed') {
+          setIsPaused(false);
+          useInferenceStore.getState().setStats({ status: 'processing' });
+          setCameraIsStreaming?.(true);
+          setIsRunning(true);
+          showToast('success', 'Camera inference resumed');
+          addLog('Camera inference resumed on live stream.', 'success');
+          return;
+        }
+      } catch (e) { }
+    }
+
+    setIsPaused(false);
+    if (!isCameraMode) {
       setFramesProcessed(0);
       setFps(0);
       setUptimeSeconds(0);
       setTubes([]);
       useInferenceStore.getState().resetStats();
-      void startVideoInference();
+      await startVideoInference();
       return;
     }
 
@@ -385,28 +389,27 @@ export function useInferenceLoop({
     setTubes([]);
     useInferenceStore.getState().resetStats();
     setIsStarting(true);
-    if (isCameraMode) {
+    try {
       const tracePx = useInferenceStore.getState().tracePx;
-      cameraService.startLiveInference('live', tracePx)
-        .then((result: any) => {
-          setIsStarting(false);
-          if (result?.status === 'error') throw new Error(result.message || 'Inference start failed');
-          setCameraIsStreaming?.(true);
-          setIsRunning(true);
-          showToast('success', 'Inference started');
-          addLog('AI inference started on the live camera stream.', 'success');
-        })
-        .catch((error: any) => {
-          setIsStarting(false);
-          setIsRunning(false);
-          showToast('error', error instanceof Error ? error.message : 'Unable to start inference');
-        });
+      const result: any = await cameraService.startLiveInference('live', tracePx);
+      setIsStarting(false);
+      if (result?.status === 'error') throw new Error(result.message || 'Inference start failed');
+      setCameraIsStreaming?.(true);
+      setIsRunning(true);
+      showToast('success', 'Inference started');
+      addLog('AI inference started on the live camera stream.', 'success');
+    } catch (error: any) {
+      setIsStarting(false);
+      setIsRunning(false);
+      showToast('error', error instanceof Error ? error.message : 'Unable to start inference');
     }
   };
 
   return {
     isRunning,
     setIsRunning,
+    isPaused,
+    setIsPaused,
     setIsStarting,
     fps,
     setFps,

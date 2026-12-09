@@ -1,6 +1,6 @@
 import React from 'react';
 import { StreamSourceType } from '../types';
-import { Video, Camera, Play, Square, Loader2, Trash2, Disc, Clock } from 'lucide-react';
+import { Video, Camera, Play, Pause, Square, Loader2, Trash2, Disc, Clock } from 'lucide-react';
 import { useInferenceStore } from '../store/inferenceStore';
 import { NumberStepper } from './ui';
 import { getApiBaseUrl } from '../lib/api';
@@ -21,6 +21,7 @@ interface SourceSelectorProps {
   onClearCustomVideo?: () => void;
 
   isRunning?: boolean;
+  isPaused?: boolean;
   isStarting?: boolean;
   isRecording?: boolean;
   isSavingRecording?: boolean;
@@ -44,6 +45,7 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
   hasActiveVideo = false,
   onClearCustomVideo,
   isRunning = false,
+  isPaused = false,
   isStarting = false,
   isRecording = false,
   isSavingRecording = false,
@@ -211,14 +213,22 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
                   <span>STARTING...</span>
                 </button>
               ) : isRunning ? (
-                /* When Running: provide ONLY STOP INFERENCE button */
-                <div className="flex items-center gap-1 sm:gap-2">
+                /* When Running: PAUSE (Space) + STOP INFERENCE */
+                <div className="flex items-center gap-1 sm:gap-1.5">
+                  <button
+                    onClick={() => onToggleRunning?.()}
+                    title="Pause inference (Space)"
+                    className="h-8 sm:h-9 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] sm:text-xs shadow-xs active:scale-95 cursor-pointer transition-all"
+                  >
+                    <Pause className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
+                    <span>PAUSE</span>
+                  </button>
                   <button
                     onClick={() => {
                       if (onStopInference) onStopInference();
                       else if (onToggleRunning) onToggleRunning();
                     }}
-                    title="Stop AI inference"
+                    title="Stop AI inference completely"
                     className="h-8 sm:h-9 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] sm:text-xs shadow-xs active:scale-95 cursor-pointer transition-all"
                   >
                     <Square className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
@@ -226,7 +236,7 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
                   </button>
                 </div>
               ) : (
-                /* When Stopped / Paused: provide START INFERENCE (and START/STOP STREAM for Camera) */
+                /* When Paused / Stopped: provide RESUME/START INFERENCE (+ STOP when paused) */
                 <div className="flex items-center gap-1 sm:gap-1.5">
                   <button
                     disabled={isCameraMode ? (!isCameraConnected || isStarting) : (isStarting || isVideoLoading)}
@@ -243,9 +253,11 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
                         ? "Video is uploading... please wait"
                         : isStarting
                           ? "Starting inference... please wait"
-                          : isCameraMode && !isStreaming
-                            ? "Start camera stream and real-time AI inference"
-                            : "Start real-time YOLOv8 AI inference"
+                          : isPaused
+                            ? "Resume paused inference (Space)"
+                            : isCameraMode && !isStreaming
+                              ? "Start camera stream and real-time AI inference"
+                              : "Start real-time AI inference (Space)"
                     }
                     className={`h-8 sm:h-9 flex items-center gap-1 sm:gap-2 px-2.5 sm:px-5 rounded-xl font-bold text-[11px] sm:text-xs shadow-sm transition-all shrink-0 ${
                       (isStarting || isVideoLoading || (isCameraMode && !isCameraConnected))
@@ -259,11 +271,24 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
                       <Play className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
                     )}
                     <span className="whitespace-nowrap">
-                      {isVideoLoading ? "UPLOADING..." : isStarting ? "STARTING..." : (
+                      {isVideoLoading ? "UPLOADING..." : isStarting ? "STARTING..." : isPaused ? (
+                        <>RESUME<span className="hidden sm:inline"> INFERENCE</span></>
+                      ) : (
                         <>START<span className="hidden sm:inline"> INFERENCE</span></>
                       )}
                     </span>
                   </button>
+
+                  {isPaused && onStopInference && (
+                    <button
+                      onClick={() => onStopInference()}
+                      title="Stop and clear paused inference"
+                      className="h-8 sm:h-9 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] sm:text-xs shadow-xs active:scale-95 cursor-pointer transition-all"
+                    >
+                      <Square className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
+                      <span>STOP</span>
+                    </button>
+                  )}
 
                   {/* For Camera: Record Button next to START INFERENCE when inference is not running */}
                   {isCameraMode && !isRunning && (
@@ -321,8 +346,8 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
                     </button>
                   )}
 
-                  {/* For Uploaded Video: Allow clearing the video so the upload card reappears */}
-                  {!isCameraMode && hasActiveVideo && onClearCustomVideo && (
+                  {/* For Uploaded Video: Allow clearing the video when not paused (STOP already stops & clears) */}
+                  {!isCameraMode && !isPaused && hasActiveVideo && onClearCustomVideo && (
                     <button
                       onClick={() => onClearCustomVideo()}
                       title="Clear loaded video and upload a new one"

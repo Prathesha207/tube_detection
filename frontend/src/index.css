@@ -390,6 +390,12 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* Fullscreen viewport fix - guarantees 100% viewport coverage with no black letterboxing */
+.detection-canvas-fit {
+  transition:
+    width 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 #detection-hero-viewport:fullscreen,
 #detection-hero-viewport:-webkit-full-screen,
 #detection-hero-viewport:-moz-full-screen,
@@ -404,6 +410,12 @@ input[type="range"]::-moz-range-thumb {
   padding: 0 !important;
   box-sizing: border-box !important;
   overflow: hidden !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .detection-canvas-fit {
+    transition: none;
+  }
 }
 
 #detection-hero-viewport:fullscreen video,

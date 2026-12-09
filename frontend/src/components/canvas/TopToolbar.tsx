@@ -5,6 +5,7 @@ import { useInferenceStore } from '../../store/inferenceStore';
 
 interface TopToolbarProps {
   isRunning: boolean;
+  isPaused?: boolean;
   hasActiveVideo: boolean;
   feedMode: 'raw' | 'depth' | 'blend' | 'inference';
   onFeedModeChange: (mode: 'raw' | 'depth' | 'blend' | 'inference') => void;
@@ -24,6 +25,7 @@ interface TopToolbarProps {
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
   isRunning,
+  isPaused = false,
   hasActiveVideo,
   feedMode,
   onFeedModeChange,
@@ -43,11 +45,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   const modelFps = useInferenceStore((state) => state.stats.model_fps);
   const storeStatus = useInferenceStore((state) => state.stats.status);
   const effectiveStatus = backendStatus || storeStatus;
-  const isMediaActive = isRunning || hasActiveVideo || (isCameraSource && isStreaming);
+  const isMediaActive = isRunning || isPaused || hasActiveVideo || (isCameraSource && isStreaming);
   if (!isMediaActive) return null;
 
   const hasInferenceResult = framesProcessed > 0 || (anomalyStatus.headsCount ?? 0) > 0 || (anomalyStatus.tailsCount ?? 0) > 0;
-  const showInferenceStatus = isRunning || hasInferenceResult;
+  const showInferenceStatus = isRunning || isPaused || hasInferenceResult;
 
   return (
     <div className="absolute top-0 left-0 right-0 p-2 sm:p-3 flex items-center justify-between gap-2 pointer-events-none z-30 max-w-full overflow-hidden">
@@ -62,9 +64,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   <span>LOADING MODEL...</span>
                 </div>
 
-              ) : isRunning ? (
+              ) : (isRunning || isPaused) ? (
                 <div className="flex items-center gap-2 font-bold text-xs sm:text-sm">
-                  {(!frameTimeMs || Number(frameTimeMs) <= 0) ? (
+                  {isPaused ? (
+                    <div className="flex items-center gap-1.5 text-amber-500">
+                      <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                      <span>PAUSED</span>
+                    </div>
+                  ) : (!frameTimeMs || Number(frameTimeMs) <= 0) ? (
                     <div className="flex items-center gap-1.5 text-sky-400 font-bold">
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                       <span>STARTING...</span>
@@ -111,7 +118,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <div className="flex items-center h-7 sm:h-8 p-0.5 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border border-[var(--border-color)] shadow-xs shrink-0 select-none">
             <button
               type="button"
-              onClick={() => onFeedModeChange('raw')}
+              onClick={(e) => { e.currentTarget.blur(); onFeedModeChange('raw'); }}
               title={isCameraSource ? "Raw RGB stream from camera" : "Raw video frames without inference overlay"}
               className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'raw'
                 ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs scale-100'
@@ -124,7 +131,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => onFeedModeChange('depth')}
+                  onClick={(e) => { e.currentTarget.blur(); onFeedModeChange('depth'); }}
                   title="Live Stereo Depth stream (Turbo colormap)"
                   className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'depth'
                     ? 'bg-cyan-500 text-white shadow-xs scale-100 shadow-[0_0_8px_rgba(6,182,212,0.4)]'
@@ -135,7 +142,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onFeedModeChange('blend')}
+                  onClick={(e) => { e.currentTarget.blur(); onFeedModeChange('blend'); }}
                   title="Ghost Blend: 50% RGB + 50% Aligned Depth overlay to verify pixel sync"
                   className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'blend'
                     ? 'bg-purple-600 text-white shadow-xs scale-100 shadow-[0_0_8px_rgba(147,51,234,0.4)]'
@@ -146,11 +153,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </button>
               </>
             )}
-            {/* INFERENCE button: active during inference (or when video results remain on canvas) */}
-            {(isRunning || (isVideoSource && hasInferenceResult)) && (
+            {/* INFERENCE button: active during inference (or when results/pause remain on canvas) */}
+            {(isRunning || isPaused || (isVideoSource && hasInferenceResult)) && (
               <button
                 type="button"
-                onClick={() => onFeedModeChange('inference')}
+                onClick={(e) => { e.currentTarget.blur(); onFeedModeChange('inference'); }}
                 title="Live YOLO detection & width measurement overlay"
                 className={`h-6 sm:h-7 px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-xs font-bold tracking-wide flex items-center justify-center cursor-pointer transition-all touch-manipulation select-none ${feedMode === 'inference'
                   ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs scale-100'
@@ -166,7 +173,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         {/* ROI Region of Interest Mask Toggle: Only displayed during active INFERENCE (or on video) */}
         {onToggleRoi && (isRunning || !isCameraSource) && (
           <button
-            onClick={onToggleRoi}
+            onClick={(e) => { e.currentTarget.blur(); onToggleRoi(); }}
             aria-label={isRoiActive ? "Close ROI Mask Editor" : "Open ROI Mask Editor"}
             title={isRoiActive ? "Close ROI Mask Editor (🎯)" : "Region of Interest Mask Editor (🎯)"}
             className={`w-7 sm:w-8 h-7 sm:h-8 flex items-center justify-center rounded-xl backdrop-blur-md border active:scale-95 shrink-0 shadow-xs cursor-pointer transition-all ${isRoiActive
@@ -179,10 +186,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         )}
 
         {/* Frame Screenshot Button: Displayed when camera is streaming/running */}
-        {onTakeSnapshot && !isRoiActive && isCameraSource && (isStreaming || isRunning) && (
+        {onTakeSnapshot && !isRoiActive && isCameraSource && (isStreaming || isRunning || isPaused) && (
           <button
             type="button"
-            onClick={onTakeSnapshot}
+            onClick={(e) => { e.currentTarget.blur(); onTakeSnapshot(); }}
             aria-label="Take Frame Screenshot"
             title="Capture Frame Screenshot (S)"
             className="w-7 sm:w-8 h-7 sm:h-8 flex items-center justify-center rounded-xl bg-[var(--btn-secondary-bg)] backdrop-blur-md border border-[var(--btn-secondary-border)] text-[var(--text-primary)] hover:text-emerald-400 hover:bg-[var(--btn-secondary-hover)] hover:border-emerald-500/30 active:scale-95 shrink-0 shadow-xs cursor-pointer transition-all"
@@ -193,7 +200,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         {/* Fullscreen Button */}
         <button
-          onClick={onToggleFullscreen}
+          type="button"
+          onClick={(e) => { e.currentTarget.blur(); onToggleFullscreen(); }}
           aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
           title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
           className="w-7 sm:w-8 h-7 sm:h-8 flex items-center justify-center rounded-xl bg-[var(--btn-secondary-bg)] backdrop-blur-md border border-[var(--btn-secondary-border)] text-[var(--text-primary)] hover:text-white hover:bg-[var(--btn-secondary-hover)] active:scale-95 shrink-0 shadow-xs cursor-pointer"

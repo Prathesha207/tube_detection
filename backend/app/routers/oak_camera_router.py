@@ -593,6 +593,24 @@ async def start_inference(session_id: str, body: InferenceStartBody = InferenceS
         raise HTTPException(status_code=500, detail=f"Failed to start inference: {e}")
 
 
+@router.post("/inference/pause")
+async def pause_inference():
+    try:
+        return oak_camera_service.pause_inference()
+    except Exception as e:
+        logger.error(f"[API ERROR] POST /oak/inference/pause: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to pause inference: {e}")
+
+
+@router.post("/inference/resume")
+async def resume_inference():
+    try:
+        return oak_camera_service.resume_inference()
+    except Exception as e:
+        logger.error(f"[API ERROR] POST /oak/inference/resume: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to resume inference: {e}")
+
+
 @router.post("/inference/stop")
 async def stop_inference():
     try:

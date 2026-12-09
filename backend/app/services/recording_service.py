@@ -86,8 +86,7 @@ class RecordingSession:
     ):
         now = datetime.now()
         if not root_path:
-            desktop = get_desktop_dir()
-            root_path = str(desktop / "recordings")
+            root_path = _resolve_recording_path()
         folder = os.path.join(root_path, now.strftime("%Y-%m-%d"))
         os.makedirs(folder, exist_ok=True)
 
@@ -118,7 +117,7 @@ class RecordingSession:
                 options    = {"preset": "ultrafast", "tune": "zerolatency", "crf": "19"}
 
         self.session_id = session_id
-        self.filename = now.strftime(f"session_%Y-%m-%d_%H-%M-%S{ext}")
+        self.filename = now.strftime(f"tube_recording_%Y-%m-%d_%H-%M-%S{ext}")
         self.video_path = os.path.join(folder, self.filename)
         self.width  = width
         self.height = height
@@ -451,26 +450,19 @@ class RecordingSession:
 
 def _get_default_recording_path() -> str:
     desktop = get_desktop_dir()
-    return str(desktop / "recordings")
+    return str(desktop / "tube_recordings")
 
 
 def _resolve_recording_path(root_path: str | None = None) -> str:
     if root_path:
         return root_path
     try:
-        from app.core.database import SessionLocal
-        from app.models.camera_model import Camera
+        from app.core.app_paths import get_configured_storage_dir
 
-        db = SessionLocal()
-        try:
-            camera    = db.query(Camera).first()
-            path = getattr(camera, "recording_video_path", None)
-            default_path = _get_default_recording_path()
-            return path or default_path
-        finally:
-            db.close()
+        base_dir = get_configured_storage_dir()
+        return str(base_dir / "tube_recordings")
     except Exception as e:
-        logger.warning(f"[RECORD] Could not resolve path from DB: {e}")
+        logger.warning(f"[RECORD] Could not resolve configured storage path: {e}")
         return _get_default_recording_path()
 
 

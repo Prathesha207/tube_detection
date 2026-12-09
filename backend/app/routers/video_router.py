@@ -542,6 +542,22 @@ async def get_status(session_id: str):
         realtime_log_service.add_log("video", "CRASH", f"Get video status failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to get video status: {e}")
 
+@router.post("/pause/{session_id}")
+async def pause_video(session_id: str):
+    paused = video_inference_service.pause_session(session_id)
+    if not paused:
+        return {"message": "Session not active.", "status": "not_running"}
+    return {"message": "Video inference paused.", "status": "paused"}
+
+
+@router.post("/resume/{session_id}")
+async def resume_video(session_id: str):
+    resumed = video_inference_service.resume_session(session_id)
+    if not resumed:
+        return {"message": "Session not active.", "status": "not_running"}
+    return {"message": "Video inference resumed.", "status": "processing"}
+
+
 @router.post("/stop/{session_id}")
 async def stop_video(session_id: str):
     try:

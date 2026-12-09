@@ -22,6 +22,7 @@ interface DetectionDrawerProps {
   logs?: LogEntry[];
   isCameraSource?: boolean;
   isRunning?: boolean;
+  isPaused?: boolean;
   isCameraConnected?: boolean;
   cameraConfig?: CameraConfig;
   onUpdateCameraConfig?: (newConfig: Partial<CameraConfig>) => void;
@@ -40,6 +41,7 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
   logs: _logs = [],
   isCameraSource = false,
   isRunning = false,
+  isPaused = false,
   isCameraConnected = false,
   cameraConfig,
   onUpdateCameraConfig,
@@ -78,13 +80,16 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
       anomalyStatus.message === 'COMPLETED' ||
       (mlStats.total_frames > 0 && mlStats.frames_processed >= mlStats.total_frames));
 
-  const isSessionActive = isRunning || (isCompleted && displayFrames > 0);
+  const isSessionActive = isRunning || isPaused || (isCompleted && displayFrames > 0);
   const isEmptyState = !isSessionActive;
   const isWarming = anomalyStatus.message === 'WARMING';
 
   const bigger = mlStats.bigger_tube;
 
   const telemetryStatusText = useMemo(() => {
+    if (isPaused || mlStats.status === 'paused' || anomalyStatus.message === 'PAUSED') {
+      return 'Paused';
+    }
     if (isRunning) {
       return isCameraSource ? 'Camera Inference' : 'Video Inference';
     }
@@ -94,14 +99,11 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
     if (mlStats.status === 'stopped' || anomalyStatus.message === 'STOPPED') {
       return 'Stopped';
     }
-    if (mlStats.status === 'paused' || anomalyStatus.message === 'PAUSED') {
-      return 'Paused';
-    }
     if (isStandby) {
       return 'Standby';
     }
     return anomalyStatus.message || 'Standby';
-  }, [isRunning, isCameraSource, isCompleted, mlStats.status, isStandby, anomalyStatus.message]);
+  }, [isPaused, isRunning, isCameraSource, isCompleted, mlStats.status, isStandby, anomalyStatus.message]);
 
   const verdictText = useMemo(() => {
     if (bigger && typeof bigger === 'object') {

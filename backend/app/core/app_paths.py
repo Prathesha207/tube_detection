@@ -175,19 +175,19 @@ def set_configured_storage_dir(path_str: str | None, allow_reset_to_desktop: boo
 
 
 def get_ml_output_dir() -> Path:
-    """Return the output directory for ML inference sessions (videos, thumbnails, results.json) in configured storage."""
+    """Return the output directory for ML inference runs in configured storage."""
     base_dir = get_configured_storage_dir()
     today_str = datetime.now().strftime("%Y-%m-%d")
-    out = base_dir / "inference_results" / today_str
+    out = base_dir / "tube_inference_results" / today_str
     out.mkdir(parents=True, exist_ok=True)
     return out
 
 
 def get_recordings_output_dir() -> Path:
-    """Return the output directory for video recordings in configured storage."""
+    """Return the output directory for camera recordings in configured storage."""
     base_dir = get_configured_storage_dir()
     today_str = datetime.now().strftime("%Y-%m-%d")
-    out = base_dir / "recordings" / today_str
+    out = base_dir / "tube_recordings" / today_str
     out.mkdir(parents=True, exist_ok=True)
     return out
 

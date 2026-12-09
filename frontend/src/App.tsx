@@ -392,6 +392,9 @@ export default function App() {
     if (isStarting || (isRunning && framesProcessed === 0)) {
       message = 'WARMING';
       subMessage = 'Loading model & warming up inference...';
+    } else if (inference.isPaused) {
+      message = 'PAUSED';
+      subMessage = 'Inference paused';
     } else if (isRunning) {
       if (tubes.length === 0) {
         type = 'NO_TUBING';
@@ -423,17 +426,18 @@ export default function App() {
         tailsCount,
       },
     };
-  }, [backendStats.heads_count, backendStats.tails_count, backendStats.status, isCameraSource, camera.isDeviceDetected, isStarting, isRunning, framesProcessed, tubes]);
+  }, [backendStats.heads_count, backendStats.tails_count, backendStats.status, isCameraSource, camera.isDeviceDetected, isStarting, isRunning, inference.isPaused, framesProcessed, tubes]);
 
   const executeSwitchMode = async (targetType: StreamSourceType) => {
     const isCurrentCamera = sourceType === 'oak-camera' || sourceType === 'webcam';
     const isTargetCamera = targetType === 'oak-camera' || targetType === 'webcam';
 
     // 1. Stop running stream/inference on previous source
+    inference.setIsPaused(false);
     if (isCurrentCamera) {
-      if (isRunning) { setIsRunning(false); cameraService.stopLiveInference().catch(() => { }); }
+      if (isRunning || inference.isPaused) { setIsRunning(false); cameraService.stopLiveInference().catch(() => { }); }
       if (camera.isStreaming) { cameraService.stopStream().catch(() => { }); camera.setIsStreaming(false); }
-    } else if (isRunning && video.videoSessionId) {
+    } else if ((isRunning || inference.isPaused) && video.videoSessionId) {
       setIsRunning(false);
       fetch(`${getApiBaseUrl()}/video/stop/${video.videoSessionId}`, { method: 'POST' }).catch(() => { });
     }
@@ -600,6 +604,7 @@ export default function App() {
     setSelectedTubeId(null);
     setLastVideoFrame(undefined);
     setIsRunning(false);
+    inference.setIsPaused(false);
     setIsStarting(false);
     setTubes([]);
     useInferenceStore.getState().resetStats();
@@ -615,6 +620,7 @@ export default function App() {
 
   const handleStopStream = async () => {
     setIsRunning(false);
+    inference.setIsPaused(false);
     setSelectedTubeId(null);
     setTubes([]);
     useInferenceStore.getState().resetStats();
@@ -646,14 +652,9 @@ export default function App() {
       }
     }
     if (sourceType === 'oak-camera' || sourceType === 'webcam') {
-      if (!isRunning && !camera.isStreaming) {
+      if (!isRunning && !inference.isPaused && !camera.isStreaming) {
         // Stream not started yet: start both stream and inference together!
         await startCameraPipeline();
-        return;
-      }
-      if (isRunning) {
-        // When running in camera mode, stopping inference must also stop stream
-        await handleStopInference();
         return;
       }
     }
@@ -663,6 +664,7 @@ export default function App() {
     camera.setCameraStartingState('ready');
     setSelectedTubeId(null);
     setIsRunning(false);
+    inference.setIsPaused(false);
     setIsStarting(false);
 
     // Clear last frames so the canvas goes blank immediately
@@ -702,7 +704,7 @@ export default function App() {
         uploadTriggerRef.current?.();
         return;
       }
-      void video.startVideoInference();
+      await inference.handleResumeInference(video.startVideoInference);
       return;
     }
     if (sourceType === 'oak-camera' || sourceType === 'webcam') {
@@ -713,7 +715,7 @@ export default function App() {
         return;
       }
     }
-    inference.handleResumeInference(video.startVideoInference);
+    await inference.handleResumeInference(video.startVideoInference);
   };
 
   // ─── 13. Keyboard Shortcuts (using refs to avoid stale closures) ──
@@ -841,6 +843,7 @@ export default function App() {
           onSourceChange={(st) => { setSourceType(st); addLog(`Stream source switched to: ${st.toUpperCase()}`, 'info'); }}
           onRequestSwitchMode={handleRequestSwitchMode}
           isRunning={isRunning}
+          isPaused={inference.isPaused}
           isStarting={isStarting}
           isRecording={recording.isRecording}
           isSavingRecording={recording.isSaving}
@@ -867,6 +870,7 @@ export default function App() {
               feedMode={feedMode}
               onFeedModeChange={setFeedMode}
               isRunning={isRunning}
+              isPaused={inference.isPaused}
               isStarting={isStarting}
               onToggleRunning={handleToggleRunning}
               onResumeInference={handleResumeInference}
@@ -912,6 +916,7 @@ export default function App() {
             logs={logs}
             isCameraSource={isCameraSource}
             isRunning={isRunning}
+            isPaused={inference.isPaused}
             isCameraConnected={camera.effectiveCameraConfig.connected}
             cameraConfig={camera.effectiveCameraConfig}
             isRecording={recording.isRecording}

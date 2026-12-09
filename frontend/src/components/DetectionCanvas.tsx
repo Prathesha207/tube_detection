@@ -6,7 +6,7 @@ import { useInferenceStore } from '../store/inferenceStore';
 import { useShallow } from 'zustand/react/shallow';
 import { cameraService } from './service/cameraService';
 
-import { Loader2 } from 'lucide-react';
+import { Expand, Loader2, Minimize2 } from 'lucide-react';
 
 // Extracted Canvas Components
 import { BoundingBoxOverlay } from './canvas/BoundingBoxOverlay';
@@ -36,6 +36,7 @@ interface DetectionCanvasProps {
   feedMode: 'raw' | 'depth' | 'blend' | 'inference';
   onFeedModeChange: (mode: 'raw' | 'depth' | 'blend' | 'inference') => void;
   isRunning: boolean;
+  isPaused?: boolean;
   isStarting?: boolean;
   onToggleRunning?: () => void;
   onResumeInference?: () => void;
@@ -71,6 +72,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   feedMode,
   onFeedModeChange,
   isRunning,
+  isPaused = false,
   isStarting,
   onToggleRunning,
   onResumeInference,
@@ -289,13 +291,13 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     ((backendStats?.tails_total || 0) > 0)
   );
 
-  // Reset overlay state whenever inference stops or video session changes
+  // Reset overlay state whenever inference stops (not while paused) or video session changes
   useEffect(() => {
-    if (!isRunning || !videoSessionId) {
+    if ((!isRunning && !isPaused) || (isVideoSource && !videoSessionId)) {
       setIsFirstFrameLoaded(false);
       setStreamError(false);
     }
-  }, [isRunning, videoSessionId]);
+  }, [isRunning, isPaused, isVideoSource, videoSessionId]);
 
   // Keep "Inference is Running..." visible until initial detections arrive, then reveal the frame!
   useEffect(() => {
@@ -427,7 +429,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   const prevIsRunningRef = useRef(isRunning);
   useEffect(() => {
     if (isCameraSource) {
-      if (!isRunning) {
+      if (!isRunning && !isPaused) {
         if (feedMode === 'inference') {
           onFeedModeChange('raw');
         }
@@ -435,7 +437,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
           setIsRoiActive(false);
         }
       } else if (!prevIsRunningRef.current && isRunning) {
-        // Transitioned from stopped -> running: default to 'inference' view
+        // Transitioned from stopped/paused -> running: default to 'inference' view
         onFeedModeChange('inference');
       }
     } else if (isVideoSource) {
@@ -447,7 +449,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       }
     }
     prevIsRunningRef.current = isRunning;
-  }, [isRunning, isCameraSource, isVideoSource, feedMode, isRoiActive, onFeedModeChange]);
+  }, [isRunning, isPaused, isCameraSource, isVideoSource, feedMode, isRoiActive, onFeedModeChange]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (hasMoved) return; // Do not trigger click/deselection if user was dragging to pan
@@ -486,10 +488,15 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     }
   }, [backendStats?.status, isRunning]);
 
-  // When window is un-minimized or focused, immediately refresh stream URL to display latest frame
+  const showingFrozenInferenceRef = useRef(false);
+  showingFrozenInferenceRef.current = Boolean(
+    feedMode === 'inference' && (isRunning || isPaused) && (isCameraSource ? lastCameraFrame : lastVideoFrame)
+  );
+
+  // When window is un-minimized or focused, immediately refresh live MJPEG stream URL unless showing a frozen inference frame
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && !showingFrozenInferenceRef.current) {
         setStreamCacheBuster(Date.now());
       }
     };
@@ -552,15 +559,15 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
 
   // Reset video aspect or clear frames when source or mode changes if needed
 
-  // When inference stops, capture the current frame
+  // When inference stops (not paused), capture the current video frame once if needed
   useEffect(() => {
-    if (!isRunning && (videoSessionId || hasActiveVideo) && effectiveFramesProcessed > 0) {
+    if (!isRunning && !isPaused && !activeLastFrame && (videoSessionId || hasActiveVideo) && effectiveFramesProcessed > 0) {
       const timer = setTimeout(() => {
         captureFrame();
       }, 100);
       return () => clearTimeout(timer);
     }
-  }, [isRunning, videoSessionId, hasActiveVideo, effectiveFramesProcessed, captureFrame]);
+  }, [isRunning, isPaused, activeLastFrame, videoSessionId, hasActiveVideo, effectiveFramesProcessed, captureFrame]);
 
   // Reset states on source change
   useEffect(() => {
@@ -568,7 +575,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   }, [effectiveVideoUrl, hasActiveVideo, sourceType]);
 
   useEffect(() => {
-    if (isRunning) {
+    if (isRunning && !activeLastFrame && effectiveFramesProcessed === 0) {
       setIsFirstFrameLoaded(false);
       // Fallback timeout: ensure overlay stays visible while stream connects and frames buffer
       const timer = setTimeout(() => {
@@ -610,10 +617,31 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         } ${isDragOver ? 'ring-4 ring-cyan-500/80 border-cyan-400' : 'border-[var(--border-color)]'} shadow-sm`}
       style={{
         backgroundColor: (isWaitingForVideo || (!isCameraConnected && isCameraSource)) ? 'var(--bg-card)' : '#000000',
-        ...(isFullscreen ? { width: '100%', height: '100%', minHeight: '100vh', maxHeight: '100vh' } : {})
+        ...(isFullscreen ? { width: '100%', height: '100%' } : {})
       }}
     >
       <input type="file" ref={fileInputRef} onChange={handleFileInputChange} accept="video/*" className="hidden" />
+
+      {/* Keep fullscreen available while the first inference frame is loading and
+          the regular canvas toolbar is temporarily hidden. */}
+      {isOverlayShowing && (isRunning || isStarting) && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.currentTarget.blur();
+            toggleFullscreen();
+          }}
+          aria-label={isFullscreen ? 'Exit Fullscreen' : 'View Inference Fullscreen'}
+          title={isFullscreen ? 'Exit Fullscreen' : 'View Inference Fullscreen'}
+          className="absolute top-3 right-3 z-50 flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--btn-secondary-border)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] shadow-sm backdrop-blur-md transition-colors hover:bg-[var(--btn-secondary-hover)] active:scale-95"
+        >
+          {isFullscreen ? (
+            <Minimize2 className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Expand className="h-4 w-4" aria-hidden="true" />
+          )}
+        </button>
+      )}
 
       {/* Video Upload Card (simple non-interactive display card) */}
       {isWaitingForVideo && (
@@ -662,7 +690,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
           style={{ cursor: cursorStyle }}
         >
           <div
-            className="relative shrink-0"
+            className="detection-canvas-fit relative shrink-0"
             style={{
               ...fittedRect,
               ...transformStyle,
@@ -673,7 +701,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
             onMouseLeave={handleDepthMouseLeave}
           >
             {/* BACKDROP: Cached or stopped frame rendered as a reliable persistent background */}
-            {effectiveBackdrop && !isRunning && (
+            {effectiveBackdrop && !isRunning && (!isPaused || streamError) && (
               <img
                 src={effectiveBackdrop}
                 className="absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-fill"
@@ -703,10 +731,10 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                         ? `${getApiBaseUrl()}/oak/blend/stream?t=${streamCacheBuster}`
                         : feedMode === 'raw'
                           ? `${getApiBaseUrl()}/oak/stream?t=${streamCacheBuster}`
-                          : (isRunning && lastCameraFrame)
+                          : ((isRunning || isPaused) && lastCameraFrame)
                             ? lastCameraFrame
                             : `${getApiBaseUrl()}/oak/stream?t=${streamCacheBuster}`)
-                    : (isRunning && lastVideoFrame)
+                    : ((isRunning || isPaused) && lastVideoFrame)
                       ? lastVideoFrame
                       : effectiveVideoUrl
                 }
@@ -721,7 +749,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                   }
                   setStreamError(false);
                   setIsFirstFrameLoaded(true);
-                  if (!isRunning && effectiveFramesProcessed > 0) {
+                  if (!isRunning && !isPaused && !activeLastFrame && effectiveFramesProcessed > 0 && !tgt.src.startsWith('data:')) {
                     captureFrame();
                   }
                 }}
@@ -762,7 +790,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
             ) : null}
 
             {/* Keep the app's overlay style, using geometry committed with this displayed frame. */}
-            {!isOverlayShowing && (isRunning || hasInferenceResult) && (feedMode === 'inference' || feedMode === 'blend') && (
+            {!isOverlayShowing && (isRunning || isPaused || hasInferenceResult) && (feedMode === 'inference' || feedMode === 'blend') && (
               <div className="absolute inset-0 z-20">
                 <BoundingBoxOverlay
                   tubes={tubes}
@@ -831,6 +859,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       {!isOverlayShowing && (
         <TopToolbar
           isRunning={isRunning}
+          isPaused={isPaused}
           hasActiveVideo={hasActiveVideo}
           feedMode={feedMode}
           onFeedModeChange={onFeedModeChange}
